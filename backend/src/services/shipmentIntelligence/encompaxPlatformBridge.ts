@@ -40,8 +40,9 @@ export type EncompaxModuleDecision = {
       affectedEntities?: { loads?: string[] };
       metrics?: { proposedState?: string };
     };
+    decisions?: Array<{ decision?: string; notes?: string | null; reviewerSeat?: string; executedAt?: string }>;
   };
-  disposition: "EXECUTE_ALLOWED" | "CONDITIONAL" | "HOLD";
+  disposition: "EXECUTE_ALLOWED" | "CONDITIONAL" | "HOLD" | "EXECUTED" | "HOLD_CHARTER_PROVENANCE";
   mayExecute: boolean;
   conditions: string | null;
 };
@@ -133,4 +134,33 @@ export async function listEncompaxModuleDecisions(authorization: string): Promis
   if (!response.ok) throw new Error(`Encompax decision feed returned ${response.status}`);
   const body = await response.json() as { decisions?: EncompaxModuleDecision[] };
   return Array.isArray(body.decisions) ? body.decisions : [];
+}
+
+export type EncompaxExecutionReportResult = {
+  sent: boolean;
+  responseStatus?: number;
+  error?: string;
+  body?: unknown;
+};
+
+// Tells Encompax that SIL carried out (or failed to carry out) an approved
+// request, so the approval can't be used again. Never throws: the caller keeps
+// the local result and resends a report that didn't get through.
+export async function reportEncompaxExecution(
+  eventId: string,
+  report: unknown,
+  authorization: string
+): Promise<EncompaxExecutionReportResult> {
+  const endpoint = `${apiBaseUrl()}/platform-overview/events/${encodeURIComponent(eventId)}/execution`;
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: authorization, "X-Encompax-Module": "sil" },
+      body: JSON.stringify(report),
+    });
+    const body = await response.json().catch(() => null) as { error?: string } | null;
+    return { sent: response.ok, responseStatus: response.status, error: response.ok ? undefined : body?.error || `Encompax API returned ${response.status}`, body };
+  } catch (error) {
+    return { sent: false, error: error instanceof Error ? error.message : "Unknown Encompax bridge error" };
+  }
 }

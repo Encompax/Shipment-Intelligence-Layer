@@ -395,6 +395,13 @@ export async function executeApprovedSilLoadTransition(
   return readJsonResponse(res, "SIL governed execution error");
 }
 
+export async function resendSilExecutionReport(signalId: string) {
+  const res = await fetch(`${SHIPMENT_INTELLIGENCE_BASE}/agent/proposals/${encodeURIComponent(signalId)}/report-execution`, {
+    method: "POST",
+  });
+  return readJsonResponse(res, "SIL execution report error");
+}
+
 export async function updateSilWorkspace(payload: Record<string, unknown>) {
   const res = await fetch(`${SHIPMENT_INTELLIGENCE_BASE}/workspace`, {
     method: "PUT",

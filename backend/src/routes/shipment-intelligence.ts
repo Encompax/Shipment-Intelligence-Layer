@@ -26,8 +26,17 @@ import {
 import {
   buildEncompaxPlatformOverviewPayload,
   listEncompaxModuleDecisions,
+  reportEncompaxExecution,
   sendSignalToEncompaxPlatformOverview,
 } from "../services/shipmentIntelligence/encompaxPlatformBridge";
+import {
+  LOCAL_EXECUTED,
+  LOCAL_EXECUTED_REPORT_PENDING,
+  alreadyExecutedLocally,
+  buildExecutionReport,
+  decisionView,
+  reportAccepted,
+} from "../services/shipmentIntelligence/governedExecution";
 import { buildSilAgentActivityReadiness } from "../services/shipmentIntelligence/agentActivityService";
 import { assistLoad, assistWorkspace, explainLoad, proposeLoadTransition, SIL_SUPPORT_AGENT_CONTRACT } from "../services/shipmentIntelligence/silSupportAgent";
 import { createHash } from "crypto";
@@ -530,7 +539,8 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
   router.get("/agent/governance-decisions", async (req: Request, res: Response) => {
     try {
       const decisions = await listEncompaxModuleDecisions(req.headers.authorization ?? "");
-      res.json({ count: decisions.length, decisions });
+      // view: the plain-language state SIL's screens show for each proposal.
+      res.json({ count: decisions.length, decisions: decisions.map((item) => ({ ...item, view: decisionView(item) })) });
     } catch (error) {
       res.status(502).json({ error: error instanceof Error ? error.message : "Decision feed unavailable" });
     }
@@ -543,25 +553,33 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
     const signalId = String(req.body?.signalId || "").trim();
     const nextState = req.body?.nextState as BrokerageLoadState | undefined;
     if (!signalId || !nextState) return res.status(400).json({ error: "signalId and nextState are required" });
+    const authorizationHeader = req.headers.authorization ?? "";
 
     try {
       const localEnvelope = (await listSilGovernanceSignalEnvelopes({ workspaceId }))
         .find((item) => item.signalId === signalId);
       if (!localEnvelope) return res.status(404).json({ error: "SIL_AGENT_PROPOSAL_NOT_FOUND" });
-      if (localEnvelope.status === "EXECUTED") {
-        return res.status(409).json({ error: "SIL_AGENT_PROPOSAL_ALREADY_EXECUTED" });
+      if (alreadyExecutedLocally(localEnvelope.status)) {
+        return res.status(409).json({ error: "SIL_AGENT_PROPOSAL_ALREADY_EXECUTED", reportPending: localEnvelope.status === LOCAL_EXECUTED_REPORT_PENDING });
       }
-      const decisions = await listEncompaxModuleDecisions(req.headers.authorization ?? "");
+      const decisions = await listEncompaxModuleDecisions(authorizationHeader);
       const authorization = decisions.find((item) => item.event.signalId === signalId);
+      const view = decisionView(authorization);
       const payload = authorization?.event.payload || {};
       const proposedLoadId = payload?.affectedEntities?.loads?.[0];
       const proposedState = payload?.metrics?.proposedState;
       if (!authorization?.mayExecute || authorization.disposition !== "EXECUTE_ALLOWED") {
-        return res.status(409).json({ error: "ENCOMPAX_APPROVAL_REQUIRED", signalId, disposition: authorization?.disposition || "HOLD" });
+        return res.status(409).json({ error: "ENCOMPAX_APPROVAL_REQUIRED", signalId, disposition: authorization?.disposition || "HOLD", view });
       }
       if (proposedLoadId !== load.loadId || proposedState !== nextState) {
         return res.status(403).json({ error: "APPROVAL_DOES_NOT_MATCH_PROPOSED_ACTION" });
       }
+      const eventId = authorization.event.id;
+      const reportFailure = async (reason: string) => reportEncompaxExecution(
+        eventId,
+        buildExecutionReport({ workspaceId: String(workspaceId || "default"), signalId, loadId: load.loadId, nextState, outcome: "FAILED", failureReason: reason }),
+        authorizationHeader,
+      );
 
       const result = transitionLoadState({
         load,
@@ -569,18 +587,67 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
         actor: `sil-agent:${(req as AuthenticatedSilRequest).silAuth?.uid || "local"}`,
         evidence: Array.isArray(req.body?.evidence) ? req.body.evidence : [],
       });
-      if (!result.accepted) return res.status(409).json(result);
-      await updateSilLoadStatus(load.loadId, result.nextState, load.workspaceId);
-      await persistSilWorkflowEvent({
-        ...result.event,
-        workspaceId,
-        source: "ENCOMPAX",
-        evidence: [...result.event.evidence, `Encompax approval: ${signalId}`],
-      });
-      await updateSilGovernanceSignalStatus(signalId, "EXECUTED");
-      res.json({ ...result, governanceDecision: authorization });
+      if (!result.accepted) {
+        // Nothing changed in SIL; tell Encompax the attempt failed. The approval
+        // stays for a retry until Encompax's attempt limit.
+        const refusal = [...((result as { warnings?: string[] }).warnings || []), ...(((result as { missingEvidence?: string[] }).missingEvidence || []).map((item) => `missing evidence: ${item}`))].join("; ");
+        const report = await reportFailure(`SIL refused the transition${refusal ? `: ${refusal}` : ""}`);
+        return res.status(409).json({ ...result, executionReport: report });
+      }
+      try {
+        await updateSilLoadStatus(load.loadId, result.nextState, load.workspaceId);
+        await persistSilWorkflowEvent({
+          ...result.event,
+          workspaceId,
+          source: "ENCOMPAX",
+          evidence: [...result.event.evidence, `Encompax approval: ${signalId}`],
+        });
+      } catch (error) {
+        const report = await reportFailure(`SIL could not save the change: ${error instanceof Error ? error.message.slice(0, 200) : "unknown error"}`);
+        return res.status(502).json({ error: "GOVERNED_EXECUTION_FAILED", executionReport: report });
+      }
+
+      // Mark it used locally first, so a retry can't apply it twice even if the
+      // report to Encompax doesn't get through; that report is resent below.
+      await updateSilGovernanceSignalStatus(signalId, LOCAL_EXECUTED_REPORT_PENDING);
+      const report = await reportEncompaxExecution(
+        eventId,
+        buildExecutionReport({ workspaceId: String(workspaceId || "default"), signalId, loadId: load.loadId, nextState, outcome: "EXECUTED" }),
+        authorizationHeader,
+      );
+      const confirmed = reportAccepted(report.responseStatus, report.error);
+      if (confirmed) await updateSilGovernanceSignalStatus(signalId, LOCAL_EXECUTED);
+      res.json({ ...result, governanceDecision: authorization, executionReport: { ...report, confirmed } });
     } catch (error) {
       res.status(502).json({ error: error instanceof Error ? error.message : "Governed execution failed" });
+    }
+  });
+
+  // Resends an execution report Encompax didn't confirm (the change was applied
+  // in SIL, but the report didn't get through).
+  router.post("/agent/proposals/:signalId/report-execution", async (req: Request, res: Response) => {
+    const workspaceId = requestWorkspaceId(req);
+    const signalId = String(req.params.signalId || "").trim();
+    const authorizationHeader = req.headers.authorization ?? "";
+    try {
+      const envelope = (await listSilGovernanceSignalEnvelopes({ workspaceId })).find((item) => item.signalId === signalId);
+      if (!envelope) return res.status(404).json({ error: "SIL_AGENT_PROPOSAL_NOT_FOUND" });
+      if (envelope.status !== LOCAL_EXECUTED_REPORT_PENDING) return res.status(409).json({ error: "NO_EXECUTION_REPORT_PENDING" });
+      const decisions = await listEncompaxModuleDecisions(authorizationHeader);
+      const decision = decisions.find((item) => item.event.signalId === signalId);
+      if (!decision) return res.status(404).json({ error: "ENCOMPAX_DECISION_NOT_FOUND" });
+      const loadId = envelope.signal?.affectedEntities?.loads?.[0] || decision.event.payload?.affectedEntities?.loads?.[0] || "";
+      const nextState = envelope.signal?.metrics?.proposedState || decision.event.payload?.metrics?.proposedState || "";
+      const report = await reportEncompaxExecution(
+        decision.event.id,
+        buildExecutionReport({ workspaceId: String(workspaceId || "default"), signalId, loadId: String(loadId), nextState: String(nextState), outcome: "EXECUTED" }),
+        authorizationHeader,
+      );
+      const confirmed = reportAccepted(report.responseStatus, report.error);
+      if (confirmed) await updateSilGovernanceSignalStatus(signalId, LOCAL_EXECUTED);
+      res.status(confirmed ? 200 : 502).json({ executionReport: { ...report, confirmed } });
+    } catch (error) {
+      res.status(502).json({ error: error instanceof Error ? error.message : "Execution report failed" });
     }
   });
 
