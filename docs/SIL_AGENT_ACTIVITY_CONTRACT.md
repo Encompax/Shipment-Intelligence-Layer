@@ -60,6 +60,16 @@ All production requests require a verified Firebase bearer token. The backend re
 
 A proposal validates the load state transition, stores its evidence envelope, and publishes it to Platform Overview with `X-Encompax-Module: sil`. Execution requires a matching load, proposed state, and central `EXECUTE_ALLOWED` disposition. The local proposal is then marked `EXECUTED` to prevent replay. Conditional, missing, rejected, or unavailable decisions remain held.
 
+### Reporting execution back to Encompax
+
+Customer requests are approved in Encompax by the organization's own admins or the SIL module owners (Approval Queue, "Module requests"). After SIL acts on an approval it tells Encompax, so the approval can't be used again and Encompax can check that SIL did what was approved. Encompax contract: `docs/module-agent-governance-contract.md` in Encompax Core, "Reporting execution back".
+
+- **Success.** SIL applies the change, marks the proposal `EXECUTED_REPORT_PENDING`, then calls `POST {ENCOMPAX_API_BASE_URL}/platform-overview/events/:eventId/execution` with the user's token, `X-Encompax-Module: sil` and `{ outcome: "EXECUTED", executionRef: "sil:<workspace>:<signalId>", executedAction: { affectedEntities: { loads: [loadId] }, metrics: { proposedState } } }`. When Encompax confirms it (200, or 409 `EXECUTION_ALREADY_REPORTED`), the proposal becomes `EXECUTED`.
+- **Report didn't get through.** The change stays applied and the proposal stays `EXECUTED_REPORT_PENDING`, which still blocks a second execution. `POST /api/shipment-intelligence/agent/proposals/:signalId/report-execution` resends it. The reference is the same, so Encompax recognizes the resend and raises no alert.
+- **Failure.** If SIL refuses the transition or can't save it, nothing changes and SIL reports `{ outcome: "FAILED", failureReason }`. Encompax keeps the approval for a retry, up to 3 failed attempts, then holds it; a new proposal is needed.
+- **Plain states.** `GET /agent/governance-decisions` adds a `view` to each decision: Waiting for approval, Approved, Approved with conditions, Not approved (with the approver's note), Carried out, Held after repeated failed attempts, Held (send again: older charter), or Held. Only Approved lets the assistant's "Execute approved" (or "Try again") button run.
+- **Production.** `ENCOMPAX_API_BASE_URL` must point at Encompax Core's API (see `docs/sil-api-production-deploy.md`). Without it SIL falls back to `http://localhost:4000/api` and every proposal fails to send.
+
 ## Operator Surfaces
 
 The web workspace exposes this contract through a compact operator conversation and action workspace attached to the selected load. It accepts questions and improvement ideas, responds with load-context evidence, and can prepare a transition draft. Drafting never submits a proposal. The operator reviews and submits separately, sees the latest governance disposition, and can execute only after approval. The UI does not receive provider credentials or decide whether execution is permitted.

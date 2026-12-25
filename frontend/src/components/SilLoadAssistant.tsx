@@ -4,6 +4,7 @@ import {
   fetchSilGovernanceDecisions,
   fetchSilLoadExplanation,
   proposeSilLoadTransition,
+  resendSilExecutionReport,
   sendSilAssistantMessage,
 } from "../api/client";
 
@@ -15,6 +16,11 @@ type Props = {
 };
 
 type Proposal = { signalId: string; nextState: string };
+// Plain-language decision state from SIL's backend (governedExecution.decisionView).
+type DecisionView = { state: string; label: string; canExecute: boolean; final: boolean; note: string | null; failedAttempts: number };
+
+const NOT_SUBMITTED: DecisionView = { state: "NOT_SUBMITTED", label: "Not submitted", canExecute: false, final: false, note: null, failedAttempts: 0 };
+const WAITING: DecisionView = { state: "WAITING", label: "Waiting for approval", canExecute: false, final: false, note: null, failedAttempts: 0 };
 type ConversationMessage = { id: string; role: "operator" | "assistant"; text: string; evidence?: string[] };
 
 const starterPrompts = [
@@ -28,7 +34,8 @@ export default function SilLoadAssistant({ loadId, currentState, allowedTransiti
   const [nextState, setNextState] = useState(allowedTransitions[0] || "");
   const [rationale, setRationale] = useState("");
   const [proposal, setProposal] = useState<Proposal | null>(null);
-  const [disposition, setDisposition] = useState("NOT_SUBMITTED");
+  const [view, setView] = useState<DecisionView>(NOT_SUBMITTED);
+  const [reportPending, setReportPending] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [operatorInput, setOperatorInput] = useState("");
@@ -38,7 +45,8 @@ export default function SilLoadAssistant({ loadId, currentState, allowedTransiti
   useEffect(() => {
     setSummary("");
     setProposal(null);
-    setDisposition("NOT_SUBMITTED");
+    setView(NOT_SUBMITTED);
+    setReportPending(null);
     setMessage(null);
     setNextState(allowedTransitions[0] || "");
     setRationale("");
@@ -55,8 +63,8 @@ export default function SilLoadAssistant({ loadId, currentState, allowedTransiti
     if (!allowedTransitions.includes(nextState)) setNextState(allowedTransitions[0] || "");
   }, [allowedTransitions, nextState]);
 
-  const approved = disposition === "EXECUTE_ALLOWED";
-  const statusLabel = useMemo(() => disposition.replaceAll("_", " "), [disposition]);
+  const approved = view.canExecute;
+  const statusLabel = useMemo(() => view.label, [view]);
 
   async function explain() {
     setBusy(true);
@@ -106,18 +114,22 @@ export default function SilLoadAssistant({ loadId, currentState, allowedTransiti
     try {
       const result = await fetchSilGovernanceDecisions();
       const decision = (result.decisions || []).find((item: any) => item.event?.signalId === proposal.signalId);
-      setDisposition(decision?.disposition || "HOLD");
+      const next: DecisionView = decision?.view || WAITING;
+      // Once Encompax has decided, the "sent" message no longer applies.
+      if (next.state !== "WAITING") setMessage((current) => (current?.startsWith("Proposal sent") ? null : current));
+      setView(next);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Governance status unavailable");
     }
   }
 
   useEffect(() => {
-    if (!proposal || approved) return;
+    // Keep checking until Encompax approves or the proposal reaches a final state.
+    if (!proposal || approved || view.final) return;
     void refreshDecision();
     const timer = window.setInterval(() => void refreshDecision(), 10000);
     return () => window.clearInterval(timer);
-  }, [proposal?.signalId, approved]);
+  }, [proposal?.signalId, approved, view.final]);
 
   async function propose() {
     if (!nextState || rationale.trim().length < 12) {
@@ -129,8 +141,8 @@ export default function SilLoadAssistant({ loadId, currentState, allowedTransiti
     try {
       const result = await proposeSilLoadTransition(loadId, nextState, rationale.trim());
       setProposal({ signalId: result.signalId, nextState });
-      setDisposition("HOLD");
-      setMessage("Proposal sent to Encompax governance.");
+      setView(WAITING);
+      setMessage("Proposal sent to Encompax. Your organization's approvers review it in Encompax.");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Proposal failed");
     } finally {
@@ -143,15 +155,37 @@ export default function SilLoadAssistant({ loadId, currentState, allowedTransiti
     setBusy(true);
     setMessage(null);
     try {
-      await executeApprovedSilLoadTransition(loadId, proposal.signalId, proposal.nextState, [
+      const result = await executeApprovedSilLoadTransition(loadId, proposal.signalId, proposal.nextState, [
         "operator confirmed approved SIL assistant action",
       ]);
-      setMessage(`Load moved to ${proposal.nextState}.`);
+      const confirmed = Boolean(result.executionReport?.confirmed);
+      setMessage(confirmed
+        ? `Load moved to ${proposal.nextState}. Encompax has it on record.`
+        : `Load moved to ${proposal.nextState}. Encompax hasn't confirmed it yet; send the report again.`);
+      setReportPending(confirmed ? null : proposal.signalId);
       setProposal(null);
-      setDisposition("EXECUTED");
+      setView({ ...NOT_SUBMITTED, state: "EXECUTED", label: "Carried out", final: true });
       await onExecuted();
     } catch (error) {
+      // A failed attempt is reported to Encompax; the approval stays for a retry
+      // until the attempt limit, so refresh the state.
       setMessage(error instanceof Error ? error.message : "Approved action failed");
+      await refreshDecision();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resendReport() {
+    if (!reportPending) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      await resendSilExecutionReport(reportPending);
+      setReportPending(null);
+      setMessage("Encompax has the change on record.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Report not sent");
     } finally {
       setBusy(false);
     }
@@ -166,7 +200,7 @@ export default function SilLoadAssistant({ loadId, currentState, allowedTransiti
         </div>
         <div className="sil-assistant-badges">
           <span className="sil-assistant-provider">{providerLabel}</span>
-          <span className={`sil-assistant-status status-${disposition.toLowerCase()}`}>{statusLabel}</span>
+          <span className={`sil-assistant-status status-${view.state.toLowerCase()}`}>{statusLabel}</span>
         </div>
       </div>
 
@@ -227,13 +261,28 @@ export default function SilLoadAssistant({ loadId, currentState, allowedTransiti
         {!proposal && (
           <button type="button" className="btn btn-primary btn-sm" onClick={propose} disabled={busy || !nextState}>Propose</button>
         )}
-        {proposal && !approved && (
+        {proposal && !approved && !view.final && (
           <button type="button" className="btn btn-sm" onClick={refreshDecision} disabled={busy}>Check status</button>
         )}
+        {proposal && view.final && (
+          <button type="button" className="btn btn-sm" onClick={() => { setProposal(null); setView(NOT_SUBMITTED); setRationale(""); }} disabled={busy}>New proposal</button>
+        )}
         {proposal && approved && (
-          <button type="button" className="btn btn-primary btn-sm" onClick={execute} disabled={busy}>Execute approved</button>
+          <button type="button" className="btn btn-primary btn-sm" onClick={execute} disabled={busy}>
+            {view.failedAttempts ? "Try again" : "Execute approved"}
+          </button>
+        )}
+        {!proposal && reportPending && (
+          <button type="button" className="btn btn-sm" onClick={resendReport} disabled={busy}>Send report again</button>
         )}
       </div>
+      {proposal && (view.note || view.failedAttempts > 0) && (
+        <small className="sil-assistant-message">
+          {view.note ? `Approver note: ${view.note}` : ""}
+          {view.note && view.failedAttempts ? " · " : ""}
+          {view.failedAttempts ? `Failed attempts: ${view.failedAttempts} of 3` : ""}
+        </small>
+      )}
       {message && <small className="sil-assistant-message" role="status">{message}</small>}
     </section>
   );

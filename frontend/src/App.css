@@ -2482,11 +2482,26 @@ td {
   text-transform: uppercase;
 }
 
-.sil-assistant-status.status-execute_allowed,
+.sil-assistant-status.status-approved,
 .sil-assistant-status.status-executed {
   border-color: #65aa88;
   color: #247251;
   background: #edf8f2;
+}
+
+.sil-assistant-status.status-rejected,
+.sil-assistant-status.status-held,
+.sil-assistant-status.status-held_after_failures,
+.sil-assistant-status.status-resend,
+.sil-assistant-status.status-conditional {
+  border-color: var(--color-warning);
+  color: var(--color-warning);
+  background: var(--color-warning-bg);
+}
+
+.sil-assistant-status {
+  text-transform: none;
+  max-width: 260px;
 }
 
 .sil-assistant-provider {
