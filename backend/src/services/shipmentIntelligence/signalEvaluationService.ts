@@ -69,6 +69,7 @@ async function loadRuleInput(workspaceId: string, now: Date): Promise<SignalRule
     carrierNames: Object.fromEntries(carriers.map((carrier) => [carrier.carrierId, carrier.carrierName])),
     lanes,
     marketRates,
+    carriers: carriers.map((carrier) => ({ carrierId: carrier.carrierId, carrierName: carrier.carrierName, falloffRate: carrier.falloffRate })),
   };
 }
 

@@ -1,7 +1,8 @@
 # SIL Operational Signals
 
 Rule-based signals for tender response delay, appointment breach risk, load at
-risk, lane rate exception and broker margin risk, plus tender performance. The rules are pure functions in
+risk, lane rate exception, broker margin risk and carrier falloff risk, plus
+tender performance. The rules are pure functions in
 `backend/src/services/shipmentIntelligence/signalRules.ts`, with every threshold in
 `SIGNAL_RULES`. Signals are advisory: they never change a load, tender, bid or
 shipment, and sending one to Encompax stays a person's action.
@@ -137,6 +138,38 @@ resolves the older per-bid signals of these types (tagged `matching-engine` or
 `market-rate`) whenever the rule doesn't raise the same one. The overview's
 lane planning signal, which shares the `LANE_RATE_EXCEPTION` type, is not
 affected.
+
+## Carrier Falloff Risk
+
+`CARRIER_FALLOFF_RISK`, rule tag `carrier-falloff`, one signal per carrier.
+
+A falloff is a load-board carrier declining a load after it was awarded, or
+backing out (declining after it had accepted). A decline before the award is
+not a falloff. Routing-guide tender rejections are not counted as falloffs:
+they are already measured by primary and secondary acceptance.
+
+| Reason | Severity |
+| --- | --- |
+| Declined or backed out of a load that is still open and not re-covered | CRITICAL |
+| 2 or more falloffs in the last 90 days | HIGH |
+| Falloff rate of 20% or more | HIGH |
+| Falloff rate of 10% or more | MEDIUM |
+| Primary routing-guide acceptance under 80% (at least 5 tenders), when the carrier uses the same ID in both | MEDIUM |
+
+- The falloff rate is falloffs over awards in the last 90 days, once the carrier
+  has at least 5 awards there. With fewer, the carrier profile's imported
+  `falloffRate` is used (a fraction such as 0.12, or a percent such as 12).
+- The signal is raised only while it matters: the carrier has a bid in play
+  (received, shortlisted or awarded) on an open load, or has just left a load
+  uncovered. Its record stays in the metrics.
+- Re-covering the load (awarding another carrier) or closing it ends the
+  CRITICAL reason. The falloff still counts toward the 90-day record.
+
+The load itself gets `LOAD_AT_RISK` with reason `CARRIER_FELL_OFF` (HIGH, or
+higher as pickup nears), naming the carrier. A load keeps its "carrier
+selected" status after the awarded carrier declines, so the load-at-risk check
+treats a falloff with no carrier awarded since as uncovered; the "no carrier"
+reason then applies as pickup nears, too.
 
 ## Calendar Feed
 
