@@ -1,7 +1,11 @@
 import { intakeCollection } from '../intake/intakeStore';
 import { SilWorkflowEvent } from './types';
 
-type RecordKind = 'loads' | 'carriers' | 'lanes' | 'marketRates';
+import type { Transaction } from 'firebase-admin/firestore';
+
+// Operational records kept in Firestore under silWorkspaces/<org>/<kind>, so
+// they survive Cloud Run restarts and are the same on every instance.
+export type RecordKind = 'loads' | 'carriers' | 'lanes' | 'marketRates' | 'shipments' | 'postings' | 'bids' | 'leanRecords';
 const recordId = (id: string) => {
   if (!id || Buffer.byteLength(id) > 1000) throw new Error('Invalid operational record ID.');
   return Buffer.from(id).toString('base64url');
@@ -35,4 +39,45 @@ export async function saveDurableRecord(kind: RecordKind, id: string, value: { w
 
 export async function updateDurableLoadStatus(loadId: string, workspaceId: string, status: string) {
   await intakeCollection(workspaceId, 'loads').doc(recordId(loadId)).update({ status, updatedAt: new Date().toISOString() });
+}
+
+// Reads records of one kind matching a field, e.g. the bids on one load.
+export async function listDurableRecordsWhere<T>(kind: RecordKind, workspaceId: string, field: string, value: string): Promise<T[]> {
+  const snapshot = await intakeCollection(workspaceId, kind).where(field, '==', value).get();
+  return snapshot.docs.map((doc) => doc.data()).filter((item) => item.workspaceId === workspaceId) as T[];
+}
+
+export type DurableTransaction = {
+  get<T>(kind: RecordKind, id: string): Promise<T | null>;
+  where<T>(kind: RecordKind, field: string, value: string): Promise<T[]>;
+  set(kind: RecordKind, id: string, value: { workspaceId?: string }): void;
+};
+
+// Runs reads and writes in one Firestore transaction, so a decision based on
+// what was read (say, that no other bid is awarded) can't be undone by a
+// concurrent write. Firestore retries the function if the data changed.
+export async function runDurableTransaction<R>(workspaceId: string, fn: (tx: DurableTransaction) => Promise<R>): Promise<R> {
+  const firestore = intakeCollection(workspaceId, 'loads').firestore;
+  return firestore.runTransaction(async (transaction: Transaction) => {
+    const writes: Array<() => void> = [];
+    const helpers: DurableTransaction = {
+      async get<T>(kind: RecordKind, id: string) {
+        const snapshot = await transaction.get(intakeCollection(workspaceId, kind).doc(recordId(id)));
+        const record = snapshot.data();
+        return record?.workspaceId === workspaceId ? (record as T) : null;
+      },
+      async where<T>(kind: RecordKind, field: string, value: string) {
+        const snapshot = await transaction.get(intakeCollection(workspaceId, kind).where(field, '==', value));
+        return snapshot.docs.map((doc) => doc.data()).filter((item) => item.workspaceId === workspaceId) as T[];
+      },
+      set(kind: RecordKind, id: string, value: { workspaceId?: string }) {
+        if (value.workspaceId !== workspaceId) throw new Error('Record ownership does not match its organization.');
+        // Firestore needs every read before the first write, so writes wait until the end.
+        writes.push(() => transaction.set(intakeCollection(workspaceId, kind).doc(recordId(id)), { ...clean(value), updatedAt: new Date().toISOString() }));
+      },
+    };
+    const result = await fn(helpers);
+    writes.forEach((write) => write());
+    return result;
+  });
 }

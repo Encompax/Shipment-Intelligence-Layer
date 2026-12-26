@@ -46,7 +46,7 @@ import {
 } from "./types";
 
 import { isFirestorePrimaryEnabled } from "../../lib/firestore";
-import { getDurableRecord, listDurableRecords, saveDurableRecord, updateDurableLoadStatus } from './durableOperationalStore';
+import { getDurableRecord, listDurableRecords, runDurableTransaction, saveDurableRecord, updateDurableLoadStatus } from './durableOperationalStore';
 import { intakeCollection } from '../intake/intakeStore';
 let seeded = false;
 const DEFAULT_WORKSPACE_ID = "workspace-shipment-operations";
@@ -76,6 +76,93 @@ const withWorkspace = <T extends { workspaceId?: string }>(record: T, workspaceI
 
 const matchesWorkspace = <T extends { workspaceId?: string }>(record: T, workspaceId?: string) =>
   !workspaceId || (record.workspaceId ?? DEFAULT_WORKSPACE_ID) === workspaceId;
+
+// Shipments, postings, bids and LEAN records: Firestore in production
+// (silWorkspaces/<org>/<kind>), the local SQLite database otherwise.
+type OperationalKind = "shipments" | "postings" | "bids" | "leanRecords";
+
+const durableScope = (workspaceId?: string) => {
+  const scope = workspaceId?.trim();
+  if (!scope) throw new Error("workspaceId is required for durable SIL records.");
+  return scope;
+};
+
+async function listOperational<T extends { workspaceId?: string }>(
+  kind: OperationalKind,
+  workspaceId: string | undefined,
+  sqlite: () => Promise<Array<{ data: string }>>
+): Promise<T[]> {
+  if (isFirestorePrimaryEnabled()) return listDurableRecords<T>(kind, durableScope(workspaceId));
+  await seedSilPersistence();
+  return (await sqlite()).map((record) => withWorkspace(fromRecord<T>(record))).filter((record) => matchesWorkspace(record, workspaceId));
+}
+
+async function getOperational<T extends { workspaceId?: string }>(
+  kind: OperationalKind,
+  id: string,
+  workspaceId: string | undefined,
+  sqlite: () => Promise<{ data: string } | null>
+): Promise<T | null> {
+  if (isFirestorePrimaryEnabled()) return getDurableRecord<T>(kind, id, durableScope(workspaceId));
+  await seedSilPersistence();
+  const record = await sqlite();
+  const value = record ? withWorkspace(fromRecord<T>(record)) : null;
+  return value && matchesWorkspace(value, workspaceId) ? value : null;
+}
+
+async function saveOperational(kind: OperationalKind, id: string, value: { workspaceId?: string }, sqlite: () => Promise<unknown>, create = false) {
+  if (isFirestorePrimaryEnabled()) {
+    await saveDurableRecord(kind, id, { ...value, workspaceId: durableScope(value.workspaceId) }, create);
+    return;
+  }
+  await sqlite();
+}
+
+// A load has at most one awarded bid, and a closed bid can't be awarded.
+export class SilBidConflictError extends Error {
+  constructor(code: "BID_ALREADY_AWARDED" | "BID_CLOSED") {
+    super(code);
+  }
+}
+const CLOSED_BID_STATES: BidState[] = ["EXPIRED", "WITHDRAWN", "REJECTED"];
+export function checkBidAward(bid: SilBid, siblings: SilBid[]) {
+  if (CLOSED_BID_STATES.includes(bid.status)) throw new SilBidConflictError("BID_CLOSED");
+  if (siblings.some((item) => item.bidId !== bid.bidId && item.loadId === bid.loadId && item.status === "AWARDED")) {
+    throw new SilBidConflictError("BID_ALREADY_AWARDED");
+  }
+}
+
+// Updates a bid; when the update awards it, checks the award rule in the same
+// transaction (Firestore) or right before the write (local SQLite).
+async function updateBidRecord(
+  bidId: string,
+  workspaceId: string | undefined,
+  update: (bid: SilBid) => SilBid
+): Promise<{ before: SilBid; after: SilBid } | null> {
+  if (isFirestorePrimaryEnabled()) {
+    const scope = durableScope(workspaceId);
+    return runDurableTransaction(scope, async (tx) => {
+      const bid = await tx.get<SilBid>("bids", bidId);
+      if (!bid) return null;
+      const after = withWorkspace(update(bid), scope);
+      if (after.status === "AWARDED" && bid.status !== "AWARDED") checkBidAward(bid, await tx.where<SilBid>("bids", "loadId", bid.loadId));
+      tx.set("bids", bidId, after);
+      return { before: bid, after };
+    });
+  }
+  await seedSilPersistence();
+  const record = await prisma.silBidRecord.findUnique({ where: { bidId } });
+  if (!record) return null;
+  const bid = withWorkspace(fromRecord<SilBid>(record));
+  if (!matchesWorkspace(bid, workspaceId)) return null;
+  const after = withWorkspace(update(bid));
+  if (after.status === "AWARDED" && bid.status !== "AWARDED") {
+    const siblings = (await prisma.silBidRecord.findMany({ where: { loadId: bid.loadId } })).map((item) => withWorkspace(fromRecord<SilBid>(item)));
+    checkBidAward(bid, siblings.filter((item) => item.workspaceId === bid.workspaceId));
+  }
+  await prisma.silBidRecord.update({ where: { bidId }, data: { status: after.status, data: json(after) } });
+  return { before: bid, after };
+}
 
 const activeDocument = (documents: SilShipmentDocument[], documentType: SilShipmentDocument["documentType"]) =>
   documents.find((document) => document.documentType === documentType && document.status !== "REJECTED");
@@ -593,9 +680,25 @@ export async function createSilLoad(input: Partial<SilLoad> & Pick<SilLoad, "cus
 }
 
 export async function listSilShipments(filters?: { workspaceId?: string }) {
-  await seedSilPersistence();
-  const records = await prisma.silShipmentRecord.findMany({ orderBy: { updatedAt: "desc" } });
-  return records.map((record) => withWorkspace(fromRecord<SilShipment>(record))).filter((record) => matchesWorkspace(record, filters?.workspaceId));
+  return listOperational<SilShipment>("shipments", filters?.workspaceId, () =>
+    prisma.silShipmentRecord.findMany({ orderBy: { updatedAt: "desc" } })
+  );
+}
+
+async function getSilShipment(shipmentId: string, workspaceId?: string) {
+  return getOperational<SilShipment>("shipments", shipmentId, workspaceId, () =>
+    prisma.silShipmentRecord.findUnique({ where: { shipmentId } })
+  );
+}
+
+async function saveSilShipment(shipment: SilShipment) {
+  await saveOperational("shipments", shipment.shipmentId, shipment, () =>
+    prisma.silShipmentRecord.upsert({
+      where: { shipmentId: shipment.shipmentId },
+      update: { loadId: shipment.loadId, state: shipment.state, source: shipment.source, data: json(shipment) },
+      create: { shipmentId: shipment.shipmentId, loadId: shipment.loadId, state: shipment.state, source: shipment.source, data: json(shipment) },
+    })
+  );
 }
 
 export async function createSilShipmentFromAward(input: {
@@ -604,7 +707,6 @@ export async function createSilShipmentFromAward(input: {
   carrier?: SilCarrierProfile;
   actor?: string;
 }) {
-  await seedSilPersistence();
   const workspaceId = input.load.workspaceId ?? input.bid.workspaceId ?? DEFAULT_WORKSPACE_ID;
   const existing = (await listSilShipments({ workspaceId })).find((shipment) => shipment.loadId === input.load.loadId);
   const shipmentId = existing?.shipmentId ?? `shipment-${normalizeIdPart(input.load.loadId, "load")}`;
@@ -654,22 +756,7 @@ export async function createSilShipmentFromAward(input: {
     source: existing?.source ?? "manual",
   });
 
-  await prisma.silShipmentRecord.upsert({
-    where: { shipmentId },
-    update: {
-      loadId: shipment.loadId,
-      state: shipment.state,
-      source: shipment.source,
-      data: json(shipment),
-    },
-    create: {
-      shipmentId: shipment.shipmentId,
-      loadId: shipment.loadId,
-      state: shipment.state,
-      source: shipment.source,
-      data: json(shipment),
-    },
-  });
+  await saveSilShipment(shipment);
 
   const event = await persistSilWorkflowEvent({
     eventId: makeId("sil_evt_shipment_created"),
@@ -745,12 +832,8 @@ export async function updateSilStopAppointment(input: {
   actor?: string;
   evidence?: string[];
 }) {
-  await seedSilPersistence();
-  const record = await prisma.silShipmentRecord.findUnique({ where: { shipmentId: input.shipmentId } });
-  if (!record) return null;
-
-  const current = withWorkspace(fromRecord<SilShipment>(record));
-  if (!matchesWorkspace(current, input.workspaceId)) return null;
+  const current = await getSilShipment(input.shipmentId, input.workspaceId);
+  if (!current) return null;
   const stop = current.stops.find((item) => item.stopId === input.stopId);
   if (!stop) return null;
 
@@ -768,13 +851,7 @@ export async function updateSilStopAppointment(input: {
   );
   const updatedShipment = withWorkspace({ ...current, stops: updatedStops });
 
-  await prisma.silShipmentRecord.update({
-    where: { shipmentId: input.shipmentId },
-    data: {
-      state: updatedShipment.state,
-      data: json(updatedShipment),
-    },
-  });
+  await saveSilShipment(updatedShipment);
 
   const updatedStop = updatedStops.find((item) => item.stopId === input.stopId)!;
   const event = await persistSilWorkflowEvent({
@@ -944,12 +1021,8 @@ export async function updateSilShipmentProgress(input: {
   actor?: string;
   evidence?: string[];
 }) {
-  await seedSilPersistence();
-  const record = await prisma.silShipmentRecord.findUnique({ where: { shipmentId: input.shipmentId } });
-  if (!record) return null;
-
-  const current = withWorkspace(fromRecord<SilShipment>(record));
-  if (!matchesWorkspace(current, input.workspaceId)) return null;
+  const current = await getSilShipment(input.shipmentId, input.workspaceId);
+  if (!current) return null;
 
   const occurredAt = input.occurredAt ?? new Date().toISOString();
   const updatedStops = current.stops.map((stop) => {
@@ -970,13 +1043,7 @@ export async function updateSilShipmentProgress(input: {
     stops: input.stopId ? updatedStops : current.stops,
   };
 
-  await prisma.silShipmentRecord.update({
-    where: { shipmentId: input.shipmentId },
-    data: {
-      state: updatedShipment.state,
-      data: json(updatedShipment),
-    },
-  });
+  await saveSilShipment(updatedShipment);
 
   const event = await persistSilWorkflowEvent({
     eventId: makeId("sil_evt_shipment_progress_updated"),
@@ -1152,13 +1219,27 @@ export async function upsertSilLane(input: Partial<SilLaneProfile> & Pick<SilLan
 }
 
 export async function listSilPostings(filters?: { workspaceId?: string }) {
-  await seedSilPersistence();
-  const records = await prisma.silLoadPostingRecord.findMany({ orderBy: { updatedAt: "desc" } });
-  return records.map((record) => withWorkspace(fromRecord<SilLoadPosting>(record))).filter((record) => matchesWorkspace(record, filters?.workspaceId));
+  return listOperational<SilLoadPosting>("postings", filters?.workspaceId, () =>
+    prisma.silLoadPostingRecord.findMany({ orderBy: { updatedAt: "desc" } })
+  );
+}
+
+async function getSilPosting(postingId: string, workspaceId?: string) {
+  return getOperational<SilLoadPosting>("postings", postingId, workspaceId, () =>
+    prisma.silLoadPostingRecord.findUnique({ where: { postingId } })
+  );
+}
+
+async function saveSilPosting(posting: SilLoadPosting, create = false) {
+  const data = { status: posting.status, board: posting.board, data: json(posting) };
+  await saveOperational("postings", posting.postingId, posting, () =>
+    create
+      ? prisma.silLoadPostingRecord.create({ data: { postingId: posting.postingId, loadId: posting.loadId, ...data } })
+      : prisma.silLoadPostingRecord.update({ where: { postingId: posting.postingId }, data })
+  , create);
 }
 
 export async function createSilPosting(input: Partial<SilLoadPosting> & Pick<SilLoadPosting, "loadId">) {
-  await seedSilPersistence();
   const load = await getSilLoad(input.loadId, input.workspaceId);
   const workspaceId = input.workspaceId ?? load?.workspaceId ?? DEFAULT_WORKSPACE_ID;
   const posting: SilLoadPosting = {
@@ -1178,15 +1259,7 @@ export async function createSilPosting(input: Partial<SilLoadPosting> & Pick<Sil
     bestCarrierId: input.bestCarrierId,
   };
 
-  await prisma.silLoadPostingRecord.create({
-    data: {
-      postingId: posting.postingId,
-      loadId: posting.loadId,
-      status: posting.status,
-      board: posting.board,
-      data: json(posting),
-    },
-  });
+  await saveSilPosting(posting, true);
 
   await updateSilLoadStatus(posting.loadId, posting.status === "POSTED" ? "POSTED" : "READY_TO_POST", posting.workspaceId);
 
@@ -1215,13 +1288,11 @@ export async function updateSilPostingVisibility(
   input: Pick<Partial<SilLoadPosting>, "visibility" | "invitedCarrierIds" | "status" | "expiresAt"> & {
     actor?: string;
     evidence?: string[];
-  }
+  },
+  workspaceId?: string
 ) {
-  await seedSilPersistence();
-  const record = await prisma.silLoadPostingRecord.findUnique({ where: { postingId } });
-  if (!record) return null;
-
-  const posting = withWorkspace(fromRecord<SilLoadPosting>(record));
+  const posting = await getSilPosting(postingId, workspaceId);
+  if (!posting) return null;
   const invitedCarrierIds = input.invitedCarrierIds ?? posting.invitedCarrierIds ?? [];
   const updatedPosting = withWorkspace({
     ...posting,
@@ -1232,14 +1303,7 @@ export async function updateSilPostingVisibility(
     invitedAt: input.invitedCarrierIds ? new Date().toISOString() : posting.invitedAt,
   });
 
-  await prisma.silLoadPostingRecord.update({
-    where: { postingId },
-    data: {
-      status: updatedPosting.status,
-      board: updatedPosting.board,
-      data: json(updatedPosting),
-    },
-  });
+  await saveSilPosting(updatedPosting);
 
   const event = await persistSilWorkflowEvent({
     eventId: makeId("sil_evt_posting_visibility_updated"),
@@ -1268,13 +1332,11 @@ export async function sendSilCarrierInvites(
     message?: string;
     expiresAt?: string;
     actor?: string;
-  }
+  },
+  workspaceId?: string
 ) {
-  await seedSilPersistence();
-  const record = await prisma.silLoadPostingRecord.findUnique({ where: { postingId } });
-  if (!record) return null;
-
-  const posting = withWorkspace(fromRecord<SilLoadPosting>(record));
+  const posting = await getSilPosting(postingId, workspaceId);
+  if (!posting) return null;
   const carrierIds = Array.from(new Set(input.carrierIds?.length ? input.carrierIds : posting.invitedCarrierIds ?? []));
   const sentAt = new Date().toISOString();
   const communications: SilCarrierInviteCommunication[] = carrierIds.map((carrierId) => ({
@@ -1301,14 +1363,7 @@ export async function sendSilCarrierInvites(
     inviteCommunications: [...(posting.inviteCommunications ?? []), ...communications],
   });
 
-  await prisma.silLoadPostingRecord.update({
-    where: { postingId },
-    data: {
-      status: updatedPosting.status,
-      board: updatedPosting.board,
-      data: json(updatedPosting),
-    },
-  });
+  await saveSilPosting(updatedPosting);
 
   const event = await persistSilWorkflowEvent({
     eventId: makeId("sil_evt_carrier_invite_sent"),
@@ -1331,13 +1386,11 @@ export async function expireSilTenderWindow(
   input?: {
     actor?: string;
     reason?: string;
-  }
+  },
+  workspaceId?: string
 ) {
-  await seedSilPersistence();
-  const record = await prisma.silLoadPostingRecord.findUnique({ where: { postingId } });
-  if (!record) return null;
-
-  const posting = withWorkspace(fromRecord<SilLoadPosting>(record));
+  const posting = await getSilPosting(postingId, workspaceId);
+  if (!posting) return null;
   const expiredAt = new Date().toISOString();
   const updatedPosting = withWorkspace({
     ...posting,
@@ -1350,27 +1403,18 @@ export async function expireSilTenderWindow(
     ),
   });
 
-  await prisma.silLoadPostingRecord.update({
-    where: { postingId },
-    data: {
-      status: updatedPosting.status,
-      board: updatedPosting.board,
-      data: json(updatedPosting),
-    },
-  });
+  await saveSilPosting(updatedPosting);
 
-  const bidRecords = await prisma.silBidRecord.findMany({ where: { postingId } });
   const expiredBids: SilBid[] = [];
-  for (const bidRecord of bidRecords) {
-    const bid = withWorkspace(fromRecord<SilBid>(bidRecord));
-    if (["RECEIVED", "SHORTLISTED"].includes(bid.status)) {
-      const updatedBid = withWorkspace({ ...bid, status: "EXPIRED" as const, expiresAt: bid.expiresAt ?? expiredAt });
-      await prisma.silBidRecord.update({
-        where: { bidId: updatedBid.bidId },
-        data: { status: updatedBid.status, data: json(updatedBid) },
-      });
-      expiredBids.push(updatedBid);
-    }
+  const openBids = (await listSilBids({ workspaceId: posting.workspaceId })).filter(
+    (bid) => bid.postingId === postingId && ["RECEIVED", "SHORTLISTED"].includes(bid.status)
+  );
+  for (const openBid of openBids) {
+    // Only a bid that is still open expires; one awarded meanwhile stays awarded.
+    const result = await updateBidRecord(openBid.bidId, posting.workspaceId, (bid) =>
+      ["RECEIVED", "SHORTLISTED"].includes(bid.status) ? { ...bid, status: "EXPIRED" as const, expiresAt: bid.expiresAt ?? expiredAt } : bid
+    );
+    if (result?.after.status === "EXPIRED" && result.before.status !== "EXPIRED") expiredBids.push(result.after);
   }
 
   const event = await persistSilWorkflowEvent({
@@ -1394,13 +1438,12 @@ export async function expireSilTenderWindow(
 }
 
 export async function listSilBids(filters?: { workspaceId?: string }) {
-  await seedSilPersistence();
-  const records = await prisma.silBidRecord.findMany({ orderBy: { updatedAt: "desc" } });
-  return records.map((record) => withWorkspace(fromRecord<SilBid>(record))).filter((record) => matchesWorkspace(record, filters?.workspaceId));
+  return listOperational<SilBid>("bids", filters?.workspaceId, () =>
+    prisma.silBidRecord.findMany({ orderBy: { updatedAt: "desc" } })
+  );
 }
 
 export async function createSilBid(input: Partial<SilBid> & Pick<SilBid, "loadId" | "carrierId" | "bidRate">) {
-  await seedSilPersistence();
   const load = await getSilLoad(input.loadId, input.workspaceId);
   const workspaceId = input.workspaceId ?? load?.workspaceId ?? DEFAULT_WORKSPACE_ID;
   let postingId = input.postingId;
@@ -1458,17 +1501,11 @@ export async function createSilBid(input: Partial<SilBid> & Pick<SilBid, "loadId
     score: input.score,
   };
 
-  await prisma.silBidRecord.create({
-    data: {
-      bidId: bid.bidId,
-      postingId: bid.postingId,
-      loadId: bid.loadId,
-      carrierId: bid.carrierId,
-      status: bid.status,
-      bidRate: bid.bidRate,
-      data: json(bid),
-    },
-  });
+  await saveOperational("bids", bid.bidId, bid, () =>
+    prisma.silBidRecord.create({
+      data: { bidId: bid.bidId, postingId: bid.postingId, loadId: bid.loadId, carrierId: bid.carrierId, status: bid.status, bidRate: bid.bidRate, data: json(bid) },
+    })
+  , true);
 
   const event = await persistSilWorkflowEvent({
     eventId: makeId("sil_evt_bid_received"),
@@ -1496,13 +1533,11 @@ export async function updateSilBidCommercials(
   > & {
     actor?: string;
     evidence?: string[];
-  }
+  },
+  workspaceId?: string
 ) {
-  await seedSilPersistence();
-  const record = await prisma.silBidRecord.findUnique({ where: { bidId } });
-  if (!record) return null;
-  const bid = withWorkspace(fromRecord<SilBid>(record));
-  const updatedBid = withWorkspace({
+  const result = await updateBidRecord(bidId, workspaceId, (bid) => {
+    const next = withWorkspace({
     ...bid,
     counterOfferRate: input.counterOfferRate ?? bid.counterOfferRate,
     counterOfferStatus: input.counterOfferStatus ?? bid.counterOfferStatus ?? "NONE",
@@ -1513,18 +1548,17 @@ export async function updateSilBidCommercials(
     expiresAt: input.expiresAt ?? bid.expiresAt,
     message: input.message ?? bid.message,
     status: input.status ?? bid.status,
+    });
+    next.totalCost =
+      next.bidRate +
+      (next.fuelSurcharge ?? 0) +
+      (next.accessorialTotal ?? 0) +
+      (next.lumperFee ?? 0) +
+      (next.detentionEstimate ?? 0);
+    return next;
   });
-  updatedBid.totalCost =
-    updatedBid.bidRate +
-    (updatedBid.fuelSurcharge ?? 0) +
-    (updatedBid.accessorialTotal ?? 0) +
-    (updatedBid.lumperFee ?? 0) +
-    (updatedBid.detentionEstimate ?? 0);
-
-  await prisma.silBidRecord.update({
-    where: { bidId },
-    data: { status: updatedBid.status, data: json(updatedBid) },
-  });
+  if (!result) return null;
+  const { before: bid, after: updatedBid } = result;
 
   const eventType = input.counterOfferRate !== undefined ? "BID_COUNTERED" : "BID_REVIEWED";
   const event = await persistSilWorkflowEvent({
@@ -1562,13 +1596,12 @@ export async function recordSilTenderResponse(
   bidId: string,
   input: Partial<SilTenderResponse> & Pick<SilTenderResponse, "responseType"> & {
     actor?: string;
-  }
+  },
+  workspaceId?: string
 ) {
-  await seedSilPersistence();
-  const record = await prisma.silBidRecord.findUnique({ where: { bidId } });
-  if (!record) return null;
-
-  const bid = withWorkspace(fromRecord<SilBid>(record));
+  const current = await getOperational<SilBid>("bids", bidId, workspaceId, () => prisma.silBidRecord.findUnique({ where: { bidId } }));
+  if (!current) return null;
+  const bid = current;
   const respondedAt = input.respondedAt ?? new Date().toISOString();
   const response: SilTenderResponse = {
     responseId: input.responseId ?? makeId("sil_tender_response"),
@@ -1586,7 +1619,7 @@ export async function recordSilTenderResponse(
     ],
   };
 
-  const nextStatus: BidState =
+  const nextStatusFor = (bid: SilBid): BidState =>
     input.responseType === "ACCEPT_TENDER"
       ? "AWARDED"
       : input.responseType === "DECLINE_TENDER"
@@ -1599,9 +1632,11 @@ export async function recordSilTenderResponse(
           ? "RECEIVED"
           : bid.status;
 
-  const updatedBid = withWorkspace({
+  // Applied to the bid as stored when the write happens, so a response that
+  // arrives at the same time as another change doesn't overwrite it.
+  const result = await updateBidRecord(bidId, workspaceId, (bid) => withWorkspace({
     ...bid,
-    status: nextStatus,
+    status: nextStatusFor(bid),
     counterOfferRate:
       input.responseType === "COUNTER" || input.responseType === "COUNTER_ACCEPTED"
         ? input.rate ?? bid.counterOfferRate
@@ -1615,15 +1650,9 @@ export async function recordSilTenderResponse(
             ? "REJECTED"
             : bid.counterOfferStatus,
     tenderResponses: [...(bid.tenderResponses ?? []), response],
-  });
-
-  await prisma.silBidRecord.update({
-    where: { bidId },
-    data: {
-      status: updatedBid.status,
-      data: json(updatedBid),
-    },
-  });
+  }));
+  if (!result) return null;
+  const updatedBid = result.after;
 
   const event = await persistSilWorkflowEvent({
     eventId: makeId("sil_evt_tender_response_recorded"),
@@ -1635,7 +1664,7 @@ export async function recordSilTenderResponse(
     loadId: updatedBid.loadId,
     bidId: updatedBid.bidId,
     carrierId: updatedBid.carrierId,
-    previousState: bid.status,
+    previousState: result.before.status,
     nextState: updatedBid.status,
     summary: `${response.responseType.replace(/_/g, " ")} recorded for ${updatedBid.bidId}.`,
     evidence: response.evidence,
@@ -1644,17 +1673,9 @@ export async function recordSilTenderResponse(
   return { bid: updatedBid, response, event };
 }
 
-export async function updateSilBidStatus(bidId: string, status: BidState) {
-  await seedSilPersistence();
-  const record = await prisma.silBidRecord.findUnique({ where: { bidId } });
-  if (!record) return null;
-  const bid = withWorkspace(fromRecord<SilBid>(record));
-  const updatedBid = withWorkspace({ ...bid, status });
-  await prisma.silBidRecord.update({
-    where: { bidId },
-    data: { status, data: json(updatedBid) },
-  });
-  return updatedBid;
+export async function updateSilBidStatus(bidId: string, status: BidState, workspaceId?: string) {
+  const result = await updateBidRecord(bidId, workspaceId, (bid) => ({ ...bid, status }));
+  return result ? result.after : null;
 }
 
 export async function listSilMarketRates(filters?: { workspaceId?: string }) {
@@ -1858,7 +1879,6 @@ export async function listSilLeanTemplates() {
 }
 
 export async function createSilLeanRecord(input: SilLeanRecordPayload) {
-  await seedSilPersistence();
   const recordId =
     input.recordId ??
     `lean-${normalizeIdPart(input.organization, "org")}-${normalizeIdPart(input.templateId, "template")}-${Date.now()}`;
@@ -1879,16 +1899,11 @@ export async function createSilLeanRecord(input: SilLeanRecordPayload) {
     createdAt: new Date().toISOString(),
   };
 
-  await prisma.silLeanRecord.create({
-    data: {
-      recordId,
-      templateId: record.templateId,
-      organization: record.organization,
-      program: record.program,
-      status: record.status,
-      data: json(record),
-    },
-  });
+  await saveOperational("leanRecords", recordId, record, () =>
+    prisma.silLeanRecord.create({
+      data: { recordId, templateId: record.templateId, organization: record.organization, program: record.program, status: record.status, data: json(record) },
+    })
+  , true);
 
   const event = await persistSilWorkflowEvent({
     eventId: makeId("sil_evt_lean_record_created"),
@@ -1905,18 +1920,18 @@ export async function createSilLeanRecord(input: SilLeanRecordPayload) {
 }
 
 export async function listSilLeanRecords(filters?: { organization?: string; templateId?: string; status?: string; workspaceId?: string }) {
-  await seedSilPersistence();
-  const records = await prisma.silLeanRecord.findMany({
-    where: {
-      organization: filters?.organization,
-      templateId: filters?.templateId,
-      status: filters?.status,
-    },
-    orderBy: { updatedAt: "desc" },
-  });
-  return records
-    .map((record) => withWorkspace(fromRecord<Record<string, unknown> & { workspaceId?: string }>(record)))
-    .filter((record) => matchesWorkspace(record, filters?.workspaceId));
+  type LeanRow = Record<string, unknown> & { workspaceId?: string; organization?: string; templateId?: string; status?: string };
+  const records = await listOperational<LeanRow>("leanRecords", filters?.workspaceId, () =>
+    prisma.silLeanRecord.findMany({
+      where: { organization: filters?.organization, templateId: filters?.templateId, status: filters?.status },
+      orderBy: { updatedAt: "desc" },
+    })
+  );
+  return records.filter((record) =>
+    (!filters?.organization || record.organization === filters.organization) &&
+    (!filters?.templateId || record.templateId === filters.templateId) &&
+    (!filters?.status || record.status === filters.status)
+  );
 }
 
 export async function getSilWorkspace(workspaceId = defaultWorkspace.workspaceId!) {
