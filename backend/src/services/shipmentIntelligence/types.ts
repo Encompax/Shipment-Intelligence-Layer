@@ -342,6 +342,7 @@ export type SilBid = {
   message?: string;
   status: BidState;
   receivedAt: string;
+  awardedAt?: string;
   score?: SilMatchScore;
   tenderResponses?: SilTenderResponse[];
 };

@@ -51,6 +51,7 @@ import { sendShipmentExceptionToKardia } from "../services/shipmentIntelligence/
 import { reportDeliveryOutcomes } from "../services/shipmentIntelligence/deliveryOutcomeReporter";
 import { committedDeliveryTime } from "../services/shipmentIntelligence/governedExecution";
 import { publishFreightMarginExposureToIris } from "../services/shipmentIntelligence/irisBridge";
+import { evaluateOperationalSignals, getTenderPerformance } from "../services/shipmentIntelligence/signalEvaluationService";
 import {
   listWorkflowEvents,
   seedWorkflowEvents,
@@ -79,7 +80,6 @@ import {
   listPersistedWorkflowEvents,
   listSilBids,
   listSilCarriers,
-  listSilGovernanceSignals,
   listSilGovernanceSignalEnvelopes,
   listSilLanes,
   listSilLeanTemplates,
@@ -178,6 +178,12 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
   };
 
   const buildGeneratedGovernanceSignals = async (workspaceId?: string) => {
+    try {
+      await evaluateOperationalSignals(workspaceId);
+    } catch (error) {
+      // A rule failure must not stop the signal list or overview from loading.
+      console.error("SIL signal rules failed", error instanceof Error ? error.message : error);
+    }
     const [bids, loads, carriers, postings] = await Promise.all([
       listSilBids({ workspaceId }),
       listSilLoads({ workspaceId }),
@@ -1719,9 +1725,26 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
   router.get("/governance-signals", async (req: Request, res: Response) => {
     const workspaceId = requestWorkspaceId(req);
     await buildGeneratedGovernanceSignals(workspaceId);
-    const persistedSignals = await listSilGovernanceSignals({ workspaceId });
-    const governanceSignals = persistedSignals;
+    // Durable list, without signals whose condition has cleared.
+    const governanceSignals = (await listSilGovernanceSignalEnvelopes({ workspaceId }))
+      .filter((envelope) => envelope.status !== "RESOLVED")
+      .map((envelope) => ({ ...envelope.signal, signalId: envelope.signalId, status: envelope.status }));
     res.json({ count: governanceSignals.length, governanceSignals });
+  });
+
+  router.post("/signals/evaluate", async (req: Request, res: Response) => {
+    const result = await evaluateOperationalSignals(requestWorkspaceId(req), { force: true });
+    if (!result) return res.status(400).json({ error: "An organization is required." });
+    const { signals, performance: _performance, ...summary } = result;
+    res.json({ ...summary, signals });
+  });
+
+  router.get("/tender-performance", async (req: Request, res: Response) => {
+    const workspaceId = requestWorkspaceId(req);
+    if (!workspaceId) return res.status(400).json({ error: "An organization is required." });
+    const days = Math.round(Number(req.query.days ?? 90));
+    if (!Number.isFinite(days) || days < 7 || days > 365) return res.status(400).json({ error: "days must be between 7 and 365." });
+    res.json(await getTenderPerformance(workspaceId, days));
   });
 
   router.get("/governance-signals/envelopes", async (req: Request, res: Response) => {

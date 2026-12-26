@@ -1,0 +1,92 @@
+# SIL Operational Signals
+
+Rule-based signals for tender response delay, appointment breach risk and load at
+risk, plus tender performance. The rules are pure functions in
+`backend/src/services/shipmentIntelligence/signalRules.ts`, with every threshold in
+`SIGNAL_RULES`. Signals are advisory: they never change a load, tender, bid or
+shipment, and sending one to Encompax stays a person's action.
+
+## When Rules Run
+
+There is no scheduler. Rules run for an organization when someone opens SIL's
+signal list or overview, at most every 5 minutes, and on the next read after any
+successful change in that organization (including a carrier answering a tender).
+`POST /api/shipment-intelligence/signals/evaluate` runs them immediately. A
+time-based condition is therefore noticed only once someone uses SIL; a scheduled
+check would need Cloud Scheduler and is a separate decision.
+
+Each signal is stored once per organization, type, load (or shipment) and
+carrier, so re-checking updates it. Only changed signals are written. A status
+someone has set is kept. When the condition clears, the signal is marked
+`RESOLVED` and drops out of `GET /governance-signals`; it stays in
+`/governance-signals/envelopes`. Load at risk is one signal per load: the carrier
+is in its metrics, so awarding a carrier updates the same signal.
+
+## Primary and Secondary Carriers
+
+Lane awards are the routing guide. An award's type is `PRIMARY`, `BACKUP` or
+`SPOT`. TMS exports often rank carriers instead: rank 1 for the primary carrier
+and 999 (or any other rank) for secondary carriers. `POST /api/lanes/:laneId/awards`
+accepts an optional `routingRank` (1 to 9999): rank 1 makes the award `PRIMARY`,
+any other rank `BACKUP`, and a conflicting `awardType` is refused. Where a rank is
+recorded it decides the role; otherwise `PRIMARY` awards are primary and the rest
+secondary.
+
+## Tender Response Delay
+
+Three separate cases, each with `metrics.tender_method`:
+
+| Method | Fires when | Severity |
+| --- | --- | --- |
+| `ROUTING_GUIDE` | A load built and tendered to the lane's awarded carrier is past its response due time (2 h when none was set). | Medium; high at twice the window or pickup within 24 h; critical within 6 h. One level higher for a primary carrier below 80% acceptance over at least 5 tenders in 90 days. |
+| `SPOT_QUOTE` | Carriers invited to quote (spot quote / request for bid) haven't quoted or declined after 4 h. | Medium; with no quotes at all, high when pickup is within 24 h and critical within 6 h. |
+| `SPOT_AWARD` | An awarded load-board bid hasn't been accepted 2 h after the award. | Medium; high after 4 h or pickup within 24 h; critical within 6 h. |
+
+A routing-guide delay for a primary carrier states its record, for example "It
+has not accepted 5 of its last 7 primary tenders (90 days)."
+
+## Tender Performance
+
+`GET /api/shipment-intelligence/tender-performance?days=90` (7 to 365):
+
+- `routingGuide.primary` and `routingGuide.secondary`: per carrier, tenders
+  issued, accepted, rejected, expired, overdue (past due with no answer) and
+  awaiting, with "not accepted" = rejected + expired + overdue and the acceptance
+  rate. A retendered attempt is counted once.
+- `spotQuote`: per carrier, invitations, quotes, declines, no response, response
+  rate and median hours to quote, and for awarded spot bids how many were
+  accepted, declined or not answered.
+
+## Appointment Breach Risk
+
+One signal per shipment, listing each stop at risk:
+
+| Finding | Severity |
+| --- | --- |
+| Stop or appointment marked missed | Critical |
+| No arrival 30 minutes after the appointment time | Critical |
+| Appointment still only requested within 12 h of it | High |
+| No appointment and the load's window opens within 24 h (6 h) | Medium (high) |
+| Appointment outside the load's pickup or delivery window | Medium |
+
+A pickup is treated as done once the shipment is in transit; a delivery once it
+is delivered.
+
+## Load at Risk
+
+One signal per load (brokerage loads and planned loads):
+
+- No carrier awarded and pickup within 24 h (high) or 6 h or already open (critical).
+- Delivery window, or planned delivery time, passed without delivery (critical).
+- A planned load whose tender was rejected or expired and not retendered
+  (medium, raised by pickup time), naming the primary or secondary carrier.
+- A planned load not yet tendered with pickup within 24 h.
+- A high or critical tender delay or appointment risk on the same load.
+
+## Appointments and Load Windows
+
+An appointment and the load's window are two records of the same commitment. If
+an appointment falls outside the window, one of them is wrong, so both signals
+report it: the appointment signal (`appointment_and_load_window_disagree`, with
+`related_signal` naming the load signal) and the load signal (reason
+`APPOINTMENT_WINDOW_MISMATCH`). Correcting either record clears both.

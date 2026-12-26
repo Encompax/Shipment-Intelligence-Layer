@@ -15,6 +15,7 @@ import { registerFulfillmentRoutes } from "./routes/fulfillment-transactions";
 import { registerInventoryMovementRoutes } from "./routes/inventory-movements";
 import { registerCycleCountRoutes } from "./routes/cycle-count-transactions";
 import { registerShipmentIntelligenceRoutes } from "./routes/shipment-intelligence";
+import { markSignalsStaleAfterWrites } from "./services/shipmentIntelligence/signalEvaluationService";
 import { AuthenticatedSilRequest, isPartnerApiPath, requireSilAuth } from "./middleware/requireSilAuth";
 import { registerEncompaxAuthRoutes } from "./routes/encompax-auth";
 import { registerFacilityRoutes } from "./routes/facilities";
@@ -73,6 +74,7 @@ app.use(fileUpload({
 registerHealthRoutes(app);
 registerEncompaxAuthRoutes(app);
 app.use("/api", requireSilAuth);
+app.use("/api", markSignalsStaleAfterWrites);
 app.get("/api/partner/context", (req, res) => {
   const context = (req as AuthenticatedSilRequest).silAuth?.partnerContext;
   if (!context) return res.status(404).json({ error: "PARTNER_CONTEXT_NOT_ACTIVE" });
