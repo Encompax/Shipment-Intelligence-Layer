@@ -19,6 +19,7 @@ import {
   updateSilGovernanceSignalStatus,
 } from "./silPersistenceService";
 import { evaluateSignalRules, RULE_TAG, SignalRuleInput, tenderPerformance } from "./signalRules";
+import { buildCalendarItems, LoadRisk } from "./calendarFeed";
 import type { SilGovernanceSignalDraft } from "./types";
 
 export const EVALUATION_INTERVAL_MS = 5 * 60_000;
@@ -108,3 +109,30 @@ export async function evaluateOperationalSignals(workspaceId: string | undefined
 export async function getTenderPerformance(workspaceId: string, windowDays: number, now = new Date()) {
   return tenderPerformance(await loadRuleInput(workspaceId, now), windowDays);
 }
+
+const SEVERITY_ORDER = ["LOW", "MEDIUM", "HIGH", "CRITICAL"];
+
+// SIL's calendar for a date range, with the highest open signal on each load.
+export async function getCalendarFeed(workspaceId: string, range: { from: number; to: number }, now = new Date()) {
+  try {
+    await evaluateOperationalSignals(workspaceId, { now });
+  } catch (error) {
+    console.error("SIL signal rules failed", error instanceof Error ? error.message : error);
+  }
+  const [input, envelopes] = await Promise.all([loadRuleInput(workspaceId, now), listSilGovernanceSignalEnvelopes({ workspaceId })]);
+  const risk: LoadRisk = {};
+  for (const envelope of envelopes) {
+    if (envelope.status === "RESOLVED") continue;
+    for (const loadId of envelope.signal.affectedEntities?.loads ?? []) {
+      const current = risk[loadId];
+      const severity = envelope.signal.severity;
+      if (!current) risk[loadId] = { severity, signalTypes: [envelope.signal.signalType] };
+      else {
+        if (SEVERITY_ORDER.indexOf(severity) > SEVERITY_ORDER.indexOf(current.severity)) current.severity = severity;
+        if (!current.signalTypes.includes(envelope.signal.signalType)) current.signalTypes.push(envelope.signal.signalType);
+      }
+    }
+  }
+  return buildCalendarItems(input, range, risk);
+}
+

@@ -51,7 +51,8 @@ import { sendShipmentExceptionToKardia } from "../services/shipmentIntelligence/
 import { reportDeliveryOutcomes } from "../services/shipmentIntelligence/deliveryOutcomeReporter";
 import { committedDeliveryTime } from "../services/shipmentIntelligence/governedExecution";
 import { publishFreightMarginExposureToIris } from "../services/shipmentIntelligence/irisBridge";
-import { evaluateOperationalSignals, getTenderPerformance } from "../services/shipmentIntelligence/signalEvaluationService";
+import { evaluateOperationalSignals, getCalendarFeed, getTenderPerformance } from "../services/shipmentIntelligence/signalEvaluationService";
+import { calendarRange } from "../services/shipmentIntelligence/calendarFeed";
 import {
   listWorkflowEvents,
   seedWorkflowEvents,
@@ -1737,6 +1738,18 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
     if (!result) return res.status(400).json({ error: "An organization is required." });
     const { signals, performance: _performance, ...summary } = result;
     res.json({ ...summary, signals });
+  });
+
+  // SIL's calendar (read-only), shown in Encompax under Mail > Calendar to
+  // people the organization gives access.
+  router.get("/calendar", async (req: Request, res: Response) => {
+    const workspaceId = requestWorkspaceId(req);
+    if (!workspaceId) return res.status(400).json({ error: "An organization is required." });
+    const range = calendarRange(req.query.from, req.query.to);
+    if ("error" in range) return res.status(400).json({ error: range.error });
+    res.setHeader("Cache-Control", "private, no-store");
+    const feed = await getCalendarFeed(workspaceId, range);
+    res.json({ module: "sil", from: new Date(range.from).toISOString(), to: new Date(range.to).toISOString(), ...feed });
   });
 
   router.get("/tender-performance", async (req: Request, res: Response) => {

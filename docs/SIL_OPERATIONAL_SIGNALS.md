@@ -90,3 +90,18 @@ an appointment falls outside the window, one of them is wrong, so both signals
 report it: the appointment signal (`appointment_and_load_window_disagree`, with
 `related_signal` naming the load signal) and the load signal (reason
 `APPOINTMENT_WINDOW_MISMATCH`). Correcting either record clears both.
+
+## Calendar Feed
+
+`GET /api/shipment-intelligence/calendar?from&to` returns SIL's scheduled items for the organization. The range can be at most 62 days; the default runs from 7 days back to 30 days ahead. The list is capped at 500 items, with `truncated` set when more exist.
+
+- **What it lists:**
+  - pickup and delivery windows (not for canceled loads);
+  - stop appointments;
+  - routing-guide tender response deadlines;
+  - spot quote deadlines, 4 h after the earliest unanswered invite;
+  - award acceptance deadlines, 2 h after the award;
+  - planned pickups and deliveries.
+- **Risk:** each item carries the highest open signal severity on its load.
+- **Read-only:** items are built from the records each time. Nothing is stored and no record changes.
+- **Where it shows:** Encompax shows the feed in Mail → Calendar to people the organization gives access (see Encompax Core `docs/calendar-sync.md`). Core calls the feed with the person's own sign-in, so SIL's usual organization and module checks apply.
