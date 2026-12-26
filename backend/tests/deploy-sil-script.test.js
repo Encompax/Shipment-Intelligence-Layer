@@ -40,7 +40,7 @@ function run(ctx, { args = [], answer = 'yes', env = {} } = {}) {
   const result = spawnSync('bash', ['scripts/deploy-sil.sh', ...args], {
     cwd: ctx.repo,
     input: `${answer}\n`,
-    env: { ...process.env, PATH: `${ctx.bin}:${process.env.PATH}`, FAKE_LOG: log, FAKE_IMAGE: ctx.image, SIL_DEPLOY_RETRY_DELAY: '0', VITE_API_BASE_URL: '', ...env },
+    env: { ...process.env, NVM_DIR: path.join(ctx.root, 'no-nvm'), PATH: `${ctx.bin}:${process.env.PATH}`, FAKE_LOG: log, FAKE_IMAGE: ctx.image, SIL_DEPLOY_RETRY_DELAY: '0', VITE_API_BASE_URL: '', ...env },
   });
   const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
   return { code: result.status, out: `${result.stdout}${result.stderr}`, calls };
@@ -106,10 +106,36 @@ test('failing tests or no "yes" stops before any build', () => {
   assert.equal(r.code, 1); assert.match(r.out, /not confirmed/); assert.ok(!ran(r.calls, 'gcloud'));
 });
 
-test('an older Node stops before the tests', () => {
+// A stand-in for nvm: `nvm use 22` works only when 22 is "installed".
+function fakeNvm(ctx, has22) {
+  const dir = path.join(ctx.root, 'nvm');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'nvm.sh'), `nvm() { [ "$1" = use ] && [ "$2" = 22 ] && ${has22 ? 'export FAKE_NODE_MAJOR=22' : 'return 3'}; }\n`);
+  return dir;
+}
+
+test('a Node other than 22 stops before the tests when nvm is not there', () => {
+  for (const major of ['20', '26']) {
+    const ctx = setup();
+    const r = run(ctx, { env: { FAKE_NODE_MAJOR: major } });
+    assert.equal(r.code, 1, major); assert.match(r.out, /Node 22 is needed/);
+    assert.match(r.out, /nvm install 22 && nvm use 22/);
+    assert.ok(!ran(r.calls, 'npm') && !ran(r.calls, 'gcloud'), r.calls.join('\n'));
+  }
+});
+
+test('a newer Node switches this run to 22 through nvm, then deploys', () => {
   const ctx = setup();
-  const r = run(ctx, { env: { FAKE_NODE_MAJOR: '20' } });
-  assert.equal(r.code, 1); assert.match(r.out, /Node 22 or later is needed/);
+  const r = run(ctx, { env: { FAKE_NODE_MAJOR: '26', NVM_DIR: fakeNvm(ctx, true) } });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Switched this run to Node 22/);
+  assert.ok(ran(r.calls, 'npm backend test'), r.calls.join('\n'));
+});
+
+test('nvm without Node 22 installed still stops before the tests', () => {
+  const ctx = setup();
+  const r = run(ctx, { env: { FAKE_NODE_MAJOR: '26', NVM_DIR: fakeNvm(ctx, false) } });
+  assert.equal(r.code, 1); assert.match(r.out, /Node 22 is needed/);
   assert.ok(!ran(r.calls, 'npm') && !ran(r.calls, 'gcloud'), r.calls.join('\n'));
 });
 

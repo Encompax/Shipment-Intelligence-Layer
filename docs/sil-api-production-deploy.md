@@ -32,8 +32,10 @@ Add `--site` when the website (`frontend/`) changed as well:
 bash scripts/deploy-sil.sh --site
 ```
 
-The script needs Node 22 or later, as in the production image (`nvm install 22`
-if Cloud Shell has an older one). It stops, with a plain message, unless it is on
+The script needs Node 22, as in the production image. Cloud Shell often starts a
+new session on a newer Node, so the script switches its own run to 22 through nvm
+when 22 is installed (`nvm install 22` once), and otherwise stops before anything
+runs. `.nvmrc` also lets `nvm use` pick 22. It stops, with a plain message, unless it is on
 a clean `main` that matches GitHub. It runs the backend tests, shows the project, service and image
 (tagged with the commit) and waits for you to type `yes`. It then builds the image,
 deploys it, and checks that Cloud Run is set to that image and that
