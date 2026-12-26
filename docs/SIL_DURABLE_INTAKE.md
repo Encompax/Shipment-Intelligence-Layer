@@ -4,7 +4,8 @@
 
 With `SIL_FIRESTORE_PRIMARY_ENABLED=true`, the authenticated organization's
 `silWorkspaces/{orgScope}` subcollections store `intakeSources`, `intakeUploads`,
-`intakeJobs`, `loads`, `carriers`, `lanes`, and `marketRates`. No client-supplied
+`intakeJobs`, `loads`, `carriers`, `lanes`, `marketRates`, `shipments` (with
+their stops and appointments), `postings`, `bids` and `leanRecords`. No client-supplied
 organization selects the storage destination. Cloud reads and writes never fall
 back to the instance's SQLite database. Empty collections stay empty.
 
@@ -92,10 +93,27 @@ must reconcile aged objects against receipts before cleanup; never delete an obj
 solely because the client did not receive a response. No automatic retention or
 garbage-collection policy is enabled by this change.
 
+## Operational Records and Awards
+
+Shipments, postings, bids and LEAN records use the same per-organization
+collections, so they survive Cloud Run restarts and read the same on every
+instance. Functions that act on one posting or bid take the caller's organization
+and find nothing in another organization. LEAN templates stay in code and are
+rebuilt at startup.
+
+A load has at most one awarded bid. Awarding a bid (operator decision, or the
+carrier accepting the tender) runs in a Firestore transaction that re-reads the
+load's bids, and is refused with `409` (`code` `BID_ALREADY_AWARDED`) if another is
+already awarded, or `BID_CLOSED` if the bid has expired, been withdrawn or been
+rejected. Expiring a posting expires only bids that are still open. Locally the
+same rule is checked right before the SQLite write.
+
+Lists read an organization's whole collection, as loads already do. That is fine
+at pilot scale; very large organizations would need paging.
+
 ## Remaining Work
 
-This is intake durability, not end-to-end logistics certification. Postings, bids,
-shipments, appointments, and LEAN records still use local SQLite. Import mapping
+This is intake durability, not end-to-end logistics certification. Import mapping
 history and resumable/idempotent concurrent import runs need a further increment.
 Load duplicate detection covers sequential retries, not simultaneous requests.
 Lane and rate writes are separate; a failed rate write can leave its lane saved.

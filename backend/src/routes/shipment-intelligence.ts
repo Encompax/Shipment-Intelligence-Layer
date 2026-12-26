@@ -96,6 +96,7 @@ import {
   updateSilGovernanceSignalStatus,
   updateSilBidCommercials,
   updateSilBidStatus,
+  SilBidConflictError,
   updateSilLoadStatus,
   updateSilPostingVisibility,
   updateSilShipmentProgress,
@@ -118,6 +119,11 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
     if (authenticatedScope) return authenticatedScope;
     if (process.env.NODE_ENV === "production") throw new Error("Authenticated organization scope is required.");
     return (req.query.workspaceId as string | undefined) ?? (req.body?.workspaceId as string | undefined);
+  };
+
+  const bidConflictText: Record<string, string> = {
+    BID_ALREADY_AWARDED: "Another bid on this load is already awarded.",
+    BID_CLOSED: "This bid is closed (expired, withdrawn or rejected) and can't be awarded.",
   };
 
   const readinessOverrideError = (body: Record<string, unknown> | undefined) => {
@@ -1111,7 +1117,7 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
       expiresAt: req.body?.expiresAt,
       actor: req.body?.actor,
       evidence: req.body?.evidence,
-    });
+    }, workspaceId);
     if (!result) return res.status(404).json({ error: "Posting not found" });
     res.json(result);
   });
@@ -1127,7 +1133,7 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
       message: req.body?.message,
       expiresAt: req.body?.expiresAt,
       actor: req.body?.actor,
-    });
+    }, workspaceId);
     if (!result) return res.status(404).json({ error: "Posting not found" });
     res.json(result);
   });
@@ -1140,7 +1146,7 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
     const result = await expireSilTenderWindow(req.params.postingId, {
       actor: req.body?.actor,
       reason: req.body?.reason,
-    });
+    }, workspaceId);
     if (!result) return res.status(404).json({ error: "Posting not found" });
     res.json(result);
   });
@@ -1251,7 +1257,9 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
     const bid = (await listSilBids({ workspaceId })).find((item) => item.bidId === req.params.bidId);
     if (!bid) return res.status(404).json({ error: "Bid not found" });
 
-    const result = await updateSilBidCommercials(req.params.bidId, {
+    let result;
+    try {
+    result = await updateSilBidCommercials(req.params.bidId, {
       counterOfferRate:
         req.body?.counterOfferRate === undefined ? undefined : Number(req.body.counterOfferRate),
       counterOfferStatus: req.body?.counterOfferStatus,
@@ -1264,7 +1272,11 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
       status: req.body?.status,
       actor: req.body?.actor,
       evidence: req.body?.evidence,
-    });
+    }, workspaceId);
+    } catch (error) {
+      if (error instanceof SilBidConflictError) return res.status(409).json({ error: bidConflictText[error.message] || error.message, code: error.message });
+      throw error;
+    }
     if (!result) return res.status(404).json({ error: "Bid not found" });
     res.json(result);
   });
@@ -1279,14 +1291,20 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
     const bid = (await listSilBids({ workspaceId })).find((item) => item.bidId === req.params.bidId);
     if (!bid) return res.status(404).json({ error: "Bid not found" });
 
-    const result = await recordSilTenderResponse(req.params.bidId, {
+    let result;
+    try {
+    result = await recordSilTenderResponse(req.params.bidId, {
       responseType,
       status: req.body?.status,
       rate: req.body?.rate === undefined ? undefined : Number(req.body.rate),
       message: req.body?.message,
       evidence: Array.isArray(req.body?.evidence) ? req.body.evidence : undefined,
       actor: req.body?.actor,
-    });
+    }, workspaceId);
+    } catch (error) {
+      if (error instanceof SilBidConflictError) return res.status(409).json({ error: bidConflictText[error.message] || error.message, code: error.message });
+      throw error;
+    }
     if (!result) return res.status(404).json({ error: "Bid not found" });
     res.json(result);
   });
@@ -1335,7 +1353,13 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
       const overrideError = readinessOverrideError(req.body);
       if (overrideError) return res.status(403).json({ error: overrideError, readiness });
     }
-    const updatedBid = await updateSilBidStatus(bid.bidId, decision);
+    let updatedBid;
+    try {
+      updatedBid = await updateSilBidStatus(bid.bidId, decision, workspaceId);
+    } catch (error) {
+      if (error instanceof SilBidConflictError) return res.status(409).json({ error: bidConflictText[error.message] || error.message, code: error.message });
+      throw error;
+    }
     const governanceSignal =
       decision === "AWARDED" && (readiness?.governanceSignal || score.governanceSignalRequired)
         ? readiness?.governanceSignal ?? buildGovernanceSignalFromMatch({ load, bid, carrier, lane, posting }, score)
