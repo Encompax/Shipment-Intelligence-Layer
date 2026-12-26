@@ -32,8 +32,9 @@ Add `--site` when the website (`frontend/`) changed as well:
 bash scripts/deploy-sil.sh --site
 ```
 
-The script stops, with a plain message, unless it is on a clean `main` that
-matches GitHub. It runs the backend tests, shows the project, service and image
+The script needs Node 22 or later, as in the production image (`nvm install 22`
+if Cloud Shell has an older one). It stops, with a plain message, unless it is on
+a clean `main` that matches GitHub. It runs the backend tests, shows the project, service and image
 (tagged with the commit) and waits for you to type `yes`. It then builds the image,
 deploys it, and checks that Cloud Run is set to that image and that
 `https://encompax-sil.web.app/api/health` reports the new revision. The API

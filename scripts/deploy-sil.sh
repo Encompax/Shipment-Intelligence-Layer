@@ -49,6 +49,8 @@ if [ "$SITE" = true ]; then
 fi
 
 step "Running the backend tests"
+node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+[ "$node_major" -ge 22 ] || stop "Node 22 or later is needed (this shell has $(node -v 2>/dev/null || echo none)), as in the production image. Run: nvm install 22, then rerun."
 ( cd backend && npm ci --no-audit --no-fund && npx prisma generate && npm test ) || stop "tests failed. Nothing was built or deployed."
 
 step "Ready to deploy"

@@ -29,7 +29,7 @@ function setup() {
   git(repo, 'push', '-q', 'origin', 'main');
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin);
-  for (const tool of ['gcloud', 'firebase', 'npm', 'npx', 'curl']) fs.writeFileSync(path.join(bin, tool), FAKE, { mode: 0o755 });
+  for (const tool of ['gcloud', 'firebase', 'npm', 'npx', 'curl', 'node']) fs.writeFileSync(path.join(bin, tool), FAKE, { mode: 0o755 });
   const image = `gcr.io/encompax-prod/encompax-sil-api:${git(repo, 'rev-parse', '--short', 'HEAD')}`;
   return { root, repo, bin, image, git: (...args) => git(repo, ...args) };
 }
@@ -104,6 +104,13 @@ test('failing tests or no "yes" stops before any build', () => {
   assert.equal(r.code, 1); assert.match(r.out, /tests failed/); assert.ok(!ran(r.calls, 'gcloud'));
   r = run(ctx, { answer: 'y' });
   assert.equal(r.code, 1); assert.match(r.out, /not confirmed/); assert.ok(!ran(r.calls, 'gcloud'));
+});
+
+test('an older Node stops before the tests', () => {
+  const ctx = setup();
+  const r = run(ctx, { env: { FAKE_NODE_MAJOR: '20' } });
+  assert.equal(r.code, 1); assert.match(r.out, /Node 22 or later is needed/);
+  assert.ok(!ran(r.calls, 'npm') && !ran(r.calls, 'gcloud'), r.calls.join('\n'));
 });
 
 test('a failed build or deploy stops the run', () => {

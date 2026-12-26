@@ -5,6 +5,7 @@ fail() { [ "$FAKE_FAIL" = "$1" ] && exit 1; exit 0; }
 case "$name" in
   npm) [ "$1" = test ] && fail tests; [ "$1" = run ] && fail site-build; exit 0 ;;
   npx) exit 0 ;;
+  node) echo "${FAKE_NODE_MAJOR:-22}"; exit 0 ;;
   firebase) fail firebase ;;
   gcloud)
     [ "$1" = builds ] && fail build
