@@ -119,3 +119,56 @@ export function reportAccepted(status: number | undefined, error: string | undef
   if (status === 200) return true;
   return status === 409 && error === "EXECUTION_ALREADY_REPORTED";
 }
+
+// Delivery outcomes (phase 5). When a load SIL changed under an approved
+// request is delivered, SIL tells Encompax whether it arrived on time.
+// Encompax works the outcome out again from the two times, with no grace
+// period: one minute after the window is late.
+export type DeliveryOutcomeBody = {
+  outcome: "ON_TIME" | "LATE" | "NO_COMMITMENT";
+  outcomeRef: string;
+  deliveredAt: string;
+  committedBy: string | null;
+  loadId: string;
+};
+
+const isoOrNull = (value: string | null | undefined) => {
+  if (!value) return null;
+  const time = new Date(value).getTime();
+  return Number.isFinite(time) ? new Date(time).toISOString() : null;
+};
+
+export function buildOutcomeReport(input: {
+  workspaceId: string;
+  signalId: string;
+  loadId: string;
+  deliveredAt: string;
+  committedBy?: string | null;
+}): DeliveryOutcomeBody {
+  const deliveredAt = isoOrNull(input.deliveredAt) || new Date().toISOString();
+  const committedBy = isoOrNull(input.committedBy);
+  const minutesLate = committedBy ? Math.ceil((new Date(deliveredAt).getTime() - new Date(committedBy).getTime()) / 60000) : null;
+  return {
+    outcome: committedBy === null ? "NO_COMMITMENT" : minutesLate! > 0 ? "LATE" : "ON_TIME",
+    // One outcome per request, so the reference is stable and a resend matches.
+    outcomeRef: `sil:${input.workspaceId}:${input.signalId}:outcome`.slice(0, 128),
+    deliveredAt,
+    committedBy,
+    loadId: input.loadId,
+  };
+}
+
+// The delivery window SIL committed to: the delivery stop's appointment,
+// else the shipment's estimate, else the load's delivery window.
+export function committedDeliveryTime(input: {
+  shipment?: { stops?: Array<{ type?: string; appointmentEnd?: string }>; estimatedDelivery?: string } | null;
+  load?: { deliveryWindowEnd?: string } | null;
+}) {
+  const stop = input.shipment?.stops?.find((item) => item.type === "DELIVERY");
+  return stop?.appointmentEnd || input.shipment?.estimatedDelivery || input.load?.deliveryWindowEnd || null;
+}
+
+export function outcomeAccepted(status: number | undefined, error: string | undefined) {
+  if (status === 200) return true;
+  return status === 409 && error === "OUTCOME_ALREADY_REPORTED";
+}

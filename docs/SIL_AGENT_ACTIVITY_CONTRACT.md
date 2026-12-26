@@ -71,6 +71,17 @@ Customer requests are approved in Encompax by the organization's own admins or t
 - **Plain states.** `GET /agent/governance-decisions` adds a `view` to each decision: Waiting for approval, Approved, Approved with conditions, Not approved (with the approver's note), Carried out, Held after repeated failed attempts, Held (send again: older charter), or Held. Only Approved lets the assistant's "Execute approved" (or "Try again") button run.
 - **Production.** `ENCOMPAX_API_BASE_URL` must point at Encompax Core's API (see `docs/sil-api-production-deploy.md`). Without it SIL falls back to `http://localhost:4000/api` and every proposal fails to send.
 
+### Delivery outcomes (phase 5)
+
+When a load reaches `DELIVERED` (a load transition, or its shipment's progress update), SIL reports the result of every request it carried out on that load to `POST /platform-overview/events/:eventId/outcome`.
+
+- **What counts as on time.** The commitment is the delivery stop's appointment end, else the shipment's estimated delivery, else the load's `deliveryWindowEnd`. Delivered at or before it is `ON_TIME`; any later, even by a minute, is `LATE`; a load with no commitment is `NO_COMMITMENT`. Encompax checks the outcome against the two times and refuses one that doesn't match.
+- **Only requests SIL carried out.** A request counts when its local status is `EXECUTED` and Encompax's feed shows it as carried out. A delivered load with no such request makes no call to Encompax.
+- **Best effort, safe to resend.** A failed report never blocks the delivery; the response's `deliveryOutcomes` shows what was confirmed. `POST /loads/:loadId/report-delivery-outcome` sends the results again. Each request's reference (`sil:<workspace>:<signalId>:outcome`) is stable, so Encompax recognizes a resend as the same report.
+- **What Encompax does with it.** Encompax keeps a track record per organization and request type. Once there are 10 results, a poor on-time rate lowers the confidence used to score new requests of that type (never raises it), and approvers see the track record on each request.
+
+Rules are in `backend/src/services/shipmentIntelligence/governedExecution.ts` (`buildOutcomeReport`, `committedDeliveryTime`), reporting in `deliveryOutcomeReporter.ts`.
+
 ## Operator Surfaces
 
 The web workspace exposes this contract through a compact operator conversation and action workspace attached to the selected load. It accepts questions and improvement ideas, responds with load-context evidence, and can prepare a transition draft. Drafting never submits a proposal. The operator reviews and submits separately, sees the latest governance disposition, and can execute only after approval. The UI does not receive provider credentials or decide whether execution is permitted.
