@@ -146,6 +146,26 @@ export type EncompaxExecutionReportResult = {
 // Tells Encompax that SIL carried out (or failed to carry out) an approved
 // request, so the approval can't be used again. Never throws: the caller keeps
 // the local result and resends a report that didn't get through.
+// Delivery outcome of a request SIL carried out (phase 5).
+export async function reportEncompaxOutcome(
+  eventId: string,
+  report: unknown,
+  authorization: string
+): Promise<EncompaxExecutionReportResult> {
+  const endpoint = `${apiBaseUrl()}/platform-overview/events/${encodeURIComponent(eventId)}/outcome`;
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: authorization, "X-Encompax-Module": "sil" },
+      body: JSON.stringify(report),
+    });
+    const body = await response.json().catch(() => null) as { error?: string } | null;
+    return { sent: response.ok, responseStatus: response.status, error: response.ok ? undefined : body?.error || `Encompax API returned ${response.status}`, body };
+  } catch (error) {
+    return { sent: false, error: error instanceof Error ? error.message : "Unknown Encompax bridge error" };
+  }
+}
+
 export async function reportEncompaxExecution(
   eventId: string,
   report: unknown,

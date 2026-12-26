@@ -48,6 +48,8 @@ import {
   sendForecastInputToMarengo,
 } from "../services/shipmentIntelligence/marengoBridge";
 import { sendShipmentExceptionToKardia } from "../services/shipmentIntelligence/kardiaBridge";
+import { reportDeliveryOutcomes } from "../services/shipmentIntelligence/deliveryOutcomeReporter";
+import { committedDeliveryTime } from "../services/shipmentIntelligence/governedExecution";
 import { publishFreightMarginExposureToIris } from "../services/shipmentIntelligence/irisBridge";
 import {
   listWorkflowEvents,
@@ -692,7 +694,53 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
       }
     }
 
-    res.status(result.accepted ? 200 : 409).json({ ...result, marengoDelivery });
+    // Delivery outcome for requests SIL carried out on this load (phase 5).
+    let deliveryOutcomes: Awaited<ReturnType<typeof reportDeliveryOutcomes>> = [];
+    if (result.accepted && result.nextState === "DELIVERED") {
+      try {
+        const shipment = (await listSilShipments({ workspaceId: load.workspaceId })).find((item) => item.loadId === load.loadId);
+        deliveryOutcomes = await reportDeliveryOutcomes({
+          workspaceId: String(load.workspaceId || "default"),
+          loadId: load.loadId,
+          deliveredAt: shipment?.actualDelivery || result.event.occurredAt || new Date().toISOString(),
+          committedBy: committedDeliveryTime({ shipment, load }),
+          authorization: req.headers.authorization ?? "",
+        });
+      } catch (error) {
+        console.error("SIL delivery outcome report failed", error instanceof Error ? error.message : "UnknownError");
+      }
+    }
+
+    res.status(result.accepted ? 200 : 409).json({ ...result, marengoDelivery, deliveryOutcomes });
+  });
+
+  // Send delivery outcomes again, e.g. after Encompax was unreachable at delivery.
+  router.post("/loads/:loadId/report-delivery-outcome", async (req: Request, res: Response) => {
+    const workspaceId = requestWorkspaceId(req);
+    const load = (await listSilLoads({ workspaceId })).find((item) => item.loadId === req.params.loadId);
+    if (!load) return res.status(404).json({ error: "Load not found" });
+    const shipment = (await listSilShipments({ workspaceId })).find((item) => item.loadId === load.loadId);
+    const delivered = load.status === "DELIVERED" || shipment?.state === "DELIVERED";
+    if (!delivered) return res.status(409).json({ error: "LOAD_NOT_DELIVERED" });
+    // The shipment's delivery time, else when the load was recorded as delivered.
+    const deliveredEvent = shipment?.actualDelivery ? null : (await listPersistedWorkflowEvents({ loadId: load.loadId, workspaceId }))
+      .filter((event) => event.nextState === "DELIVERED" && event.previousState !== "DELIVERED")
+      .sort((x, y) => String(y.occurredAt).localeCompare(String(x.occurredAt)))[0];
+    const deliveredAt = shipment?.actualDelivery || deliveredEvent?.occurredAt;
+    if (!deliveredAt) return res.status(409).json({ error: "DELIVERY_TIME_UNKNOWN" });
+    try {
+      const deliveryOutcomes = await reportDeliveryOutcomes({
+        workspaceId: String(load.workspaceId || workspaceId || "default"),
+        loadId: load.loadId,
+        deliveredAt,
+        committedBy: committedDeliveryTime({ shipment, load }),
+        authorization: req.headers.authorization ?? "",
+      });
+      const allConfirmed = deliveryOutcomes.every((item) => item.confirmed);
+      res.status(allConfirmed ? 200 : 502).json({ deliveryOutcomes });
+    } catch (error) {
+      res.status(502).json({ error: error instanceof Error ? error.message : "Delivery outcome report failed" });
+    }
   });
 
   router.get("/shipments", async (req: Request, res: Response) => {
@@ -976,8 +1024,24 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
       catch (error) { irisDelivery = { sent: false, status: 502, response: { error: error instanceof Error ? error.message : "Iris publication failed" } }; }
     }
 
+    let deliveryOutcomes: Awaited<ReturnType<typeof reportDeliveryOutcomes>> = [];
+    if (result.shipment.state === "DELIVERED" && result.event.previousState !== "DELIVERED" && result.shipment.loadId) {
+      try {
+        deliveryOutcomes = await reportDeliveryOutcomes({
+          workspaceId: String(result.shipment.workspaceId || workspaceId || "default"),
+          loadId: result.shipment.loadId,
+          deliveredAt: result.shipment.actualDelivery || result.event.occurredAt,
+          committedBy: committedDeliveryTime({ shipment: result.shipment, load: lifecycleLoad }),
+          authorization: req.headers.authorization ?? "",
+        });
+      } catch (error) {
+        console.error("SIL delivery outcome report failed", error instanceof Error ? error.message : "UnknownError");
+      }
+    }
+
     res.json({
       ...result,
+      deliveryOutcomes,
       readiness: dispatchReadiness,
       overrideEvent,
       documentRequirements,
