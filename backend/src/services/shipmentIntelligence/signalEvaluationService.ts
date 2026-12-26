@@ -12,7 +12,9 @@ import {
   listSilBids,
   listSilCarriers,
   listSilGovernanceSignalEnvelopes,
+  listSilLanes,
   listSilLoads,
+  listSilMarketRates,
   listSilPostings,
   listSilShipments,
   persistSilGovernanceSignal,
@@ -46,13 +48,15 @@ export function markSignalsStaleAfterWrites(req: Request, res: Response, next: N
 }
 
 async function loadRuleInput(workspaceId: string, now: Date): Promise<SignalRuleInput> {
-  const [loads, postings, bids, shipments, carriers, tenderQueue] = await Promise.all([
+  const [loads, postings, bids, shipments, carriers, tenderQueue, lanes, marketRates] = await Promise.all([
     listSilLoads({ workspaceId }),
     listSilPostings({ workspaceId }),
     listSilBids({ workspaceId }),
     listSilShipments({ workspaceId }),
     listSilCarriers({ workspaceId }),
     listTenderQueue(workspaceId),
+    listSilLanes({ workspaceId }),
+    listSilMarketRates({ workspaceId }),
   ]);
   return {
     now,
@@ -63,8 +67,20 @@ async function loadRuleInput(workspaceId: string, now: Date): Promise<SignalRule
     shipments,
     tenderQueue,
     carrierNames: Object.fromEntries(carriers.map((carrier) => [carrier.carrierId, carrier.carrierName])),
+    lanes,
+    marketRates,
   };
 }
+
+// Before the lane rate and margin rules, the bid review and the market rate
+// check raised these two signal types per bid with their own thresholds. The
+// rules own them now, so evaluation also resolves those older signals when
+// the rule doesn't raise the same one.
+const SUPERSEDED_TAGS = ["matching-engine", "market-rate"];
+const SUPERSEDED_TYPES = ["LANE_RATE_EXCEPTION", "BROKER_MARGIN_RISK"];
+const ruleOwned = (signal: SilGovernanceSignalDraft) =>
+  Boolean(signal.tags?.includes(RULE_TAG)) ||
+  (SUPERSEDED_TYPES.includes(signal.signalType) && Boolean(signal.tags?.some((tag) => SUPERSEDED_TAGS.includes(tag))));
 
 const comparable = (signal: SilGovernanceSignalDraft) =>
   JSON.stringify([signal.severity, signal.description, signal.metrics, signal.affectedEntities]);
@@ -81,7 +97,7 @@ export async function evaluateOperationalSignals(workspaceId: string | undefined
   const { signals, performance } = evaluateSignalRules(input);
   const existing = new Map(
     (await listSilGovernanceSignalEnvelopes({ workspaceId }))
-      .filter((envelope) => envelope.signal.tags?.includes(RULE_TAG))
+      .filter((envelope) => ruleOwned(envelope.signal))
       .map((envelope) => [envelope.signalId, envelope])
   );
 

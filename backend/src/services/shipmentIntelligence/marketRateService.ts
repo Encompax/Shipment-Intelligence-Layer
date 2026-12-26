@@ -1,6 +1,14 @@
+// Market rate check for one load (and optionally one bid). It uses the same lane
+// band and margin rules as the signal evaluation (signalRules.ts), so the check
+// and the signals list always agree. It doesn't save signals: evaluation does.
+import {
+  bidCommercials,
+  commercialSignalsForBid,
+  laneMarketBand,
+  SIGNAL_RULES,
+} from "./signalRules";
 import {
   SilBid,
-  SilGovernanceSignalDraft,
   SilLaneProfile,
   SilLoad,
   SilMarketRateAnalysis,
@@ -10,109 +18,61 @@ import {
 import { recordWorkflowEvent } from "./workflowEventService";
 
 const round = (value: number) => Math.round(value * 100) / 100;
-
-const bidTotalCost = (bid?: SilBid) =>
-  bid
-    ? bid.totalCost ??
-      bid.bidRate + (bid.fuelSurcharge ?? 0) + (bid.accessorialTotal ?? 0) + (bid.lumperFee ?? 0) + (bid.detentionEstimate ?? 0)
-    : undefined;
-
-function pressureLevel(rateVariancePercent: number, projectedMargin?: number | null): SilSeverity {
-  if (projectedMargin !== undefined && projectedMargin !== null && projectedMargin < 0) return "CRITICAL";
-  if (rateVariancePercent >= 18) return "CRITICAL";
-  if (rateVariancePercent >= 8) return "HIGH";
-  if (rateVariancePercent >= 3) return "MEDIUM";
-  return "LOW";
-}
-
-function buildLaneSignal(input: {
-  load: SilLoad;
-  bid?: SilBid;
-  lane?: SilLaneProfile;
-  analysis: SilMarketRateAnalysis;
-}): SilGovernanceSignalDraft | undefined {
-  if (!["HIGH", "CRITICAL"].includes(input.analysis.pressureLevel)) return undefined;
-
-  return {
-    signalType:
-      input.analysis.projectedMargin !== undefined &&
-      input.analysis.projectedMargin !== null &&
-      input.analysis.projectedMargin < (input.load.marginTarget ?? 0)
-        ? "BROKER_MARGIN_RISK"
-        : "LANE_RATE_EXCEPTION",
-    sourceModule: "SHIPMENT_INTELLIGENCE_LAYER",
-    severity: input.analysis.pressureLevel,
-    confidenceScore: 0.78,
-    description: `Lane rate pressure detected for ${input.load.customerName ?? input.load.customerId}.`,
-    businessDomains: ["TRANSPORTATION", "FREIGHT_BROKERAGE", "FINANCE", "RISK"],
-    affectedEntities: {
-      loads: [input.load.loadId],
-      lanes: input.lane ? [input.lane.laneId] : [],
-      customers: [input.load.customerId],
-      carriers: input.bid ? [input.bid.carrierId] : [],
-    },
-    metrics: {
-      bid_rate: input.analysis.bidRate ?? null,
-      bid_total_cost:
-        input.bid?.totalCost ??
-        (input.bid
-          ? input.bid.bidRate +
-            (input.bid.fuelSurcharge ?? 0) +
-            (input.bid.accessorialTotal ?? 0) +
-            (input.bid.lumperFee ?? 0) +
-            (input.bid.detentionEstimate ?? 0)
-          : null),
-      market_median_rate: input.analysis.marketMedianRate ?? null,
-      target_buy_rate: input.analysis.targetBuyRate ?? null,
-      target_sell_rate: input.analysis.targetSellRate ?? null,
-      projected_margin: input.analysis.projectedMargin ?? null,
-      rate_variance_percent: input.analysis.rateVariancePercent ?? null,
-    },
-    tags: ["sil", "market-rate", "margin", "lane"],
-    recommendedActions: [
-      {
-        actionType: "REVIEW_RATE_AND_MARGIN_PRESSURE",
-        targetModule: "PLATFORM_OVERVIEW",
-        priority: input.analysis.pressureLevel,
-        description: "Review rate variance and projected margin before carrier award or customer commitment.",
-      },
-    ],
-    rawPayloadRef: input.bid ? `sil:bid:${input.bid.bidId}` : `sil:load:${input.load.loadId}`,
-  };
-}
+const ORDER: SilSeverity[] = ["LOW", "MEDIUM", "HIGH", "CRITICAL"];
 
 export function analyzeMarketRate(input: {
   load: SilLoad;
   lane?: SilLaneProfile;
   bid?: SilBid;
   observations?: SilMarketRateObservation[];
+  carrierNames?: Record<string, string>;
+  now?: Date;
 }): SilMarketRateAnalysis {
-  const medianFromObservation = input.observations?.find((item) => item.laneId === input.lane?.laneId)?.medianRate;
-  const marketMedianRate = input.lane?.marketRateMedian ?? medianFromObservation;
+  const now = input.now ?? new Date();
+  const band = input.lane ? laneMarketBand(input.lane.laneId, input.observations, now) : null;
+  const view = input.bid ? bidCommercials(input.load, input.bid, band) : null;
+  const signals = input.bid && view
+    ? commercialSignalsForBid(
+        { workspaceId: input.load.workspaceId ?? "", carrierNames: input.carrierNames },
+        input.load,
+        input.bid,
+        input.lane,
+        band,
+        view
+      )
+    : [];
+
+  const marketMedianRate = band?.median ?? input.lane?.marketRateMedian ?? undefined;
   const bidRate = input.bid?.bidRate;
-  const totalCost = bidTotalCost(input.bid);
-  const targetBuyRate = input.load.targetBuyRate;
-  const targetSellRate = input.load.targetSellRate;
-  const customerCharges = (input.load.fuelSurcharge ?? 0) + (input.load.accessorialEstimate ?? 0) + (input.load.lumperEstimate ?? 0);
-  const projectedMargin = totalCost !== undefined && targetSellRate !== undefined ? targetSellRate + customerCharges - totalCost : undefined;
-  const rateBasis = totalCost ?? targetBuyRate;
+  const rateBasis = view?.totalCost ?? input.load.targetBuyRate;
   const rateVariancePercent =
-    rateBasis !== undefined && marketMedianRate
-      ? round(((rateBasis - marketMedianRate) / marketMedianRate) * 100)
-      : undefined;
+    rateBasis !== undefined && marketMedianRate ? round(((rateBasis - marketMedianRate) / marketMedianRate) * 100) : undefined;
+  const projectedMargin = view?.projectedMargin ?? undefined;
   const marginVariance =
-    projectedMargin !== undefined && input.load.marginTarget !== undefined
-      ? round(projectedMargin - input.load.marginTarget)
-      : undefined;
-  const pressure = pressureLevel(Math.abs(rateVariancePercent ?? 0), projectedMargin);
+    projectedMargin !== undefined && view?.marginTarget != null ? round(projectedMargin - view.marginTarget) : undefined;
+  const pressureLevel = signals.reduce<SilSeverity>(
+    (worst, signal) => (ORDER.indexOf(signal.severity) > ORDER.indexOf(worst) ? signal.severity : worst),
+    "LOW"
+  );
 
   const evidence = [
-    marketMedianRate !== undefined ? `Market median rate: ${marketMedianRate}` : "Market median rate unavailable",
+    band?.enough
+      ? `Market band: ${band.low} to ${band.high} (median ${band.median}), ${band.points} rates in the last ${SIGNAL_RULES.marketWindowDays} days`
+      : band
+        ? `Market band unavailable: needs at least ${SIGNAL_RULES.marketMinPoints} rates on this lane from the last ${SIGNAL_RULES.marketWindowDays} days (has ${band.points})`
+        : "Market band unavailable: no lane matches this load",
     bidRate !== undefined ? `Bid rate: ${bidRate}` : "Bid rate unavailable",
-    projectedMargin !== undefined ? `Projected margin: ${projectedMargin}` : "Projected margin unavailable",
-    rateVariancePercent !== undefined
-      ? `Rate variance from median: ${rateVariancePercent}%`
-      : "Rate variance unavailable",
+    view ? `Bid total cost with accessorials: ${view.totalCost}` : "Bid total cost unavailable",
+    view?.outsideBandPercent != null
+      ? `${view.outsideBandPercent}% ${view.laneRateStatus === "ABOVE_BAND" ? "above" : "below"} the market band`
+      : view?.laneRateStatus === "WITHIN_BAND"
+        ? "Within the market band"
+        : "Not compared with the market band",
+    !view
+      ? "Margin needs a bid"
+      : view.sellTotal === null
+        ? "Margin unknown: the load has no sell rate"
+        : `Projected margin: ${view.projectedMargin} on a sell total of ${view.sellTotal}${view.marginTarget !== null ? ` (target ${view.marginTarget})` : ""}`,
   ];
 
   const analysis: SilMarketRateAnalysis = {
@@ -120,35 +80,31 @@ export function analyzeMarketRate(input: {
     loadId: input.load.loadId,
     bidId: input.bid?.bidId,
     marketMedianRate,
+    marketBand: band ? { low: band.low, median: band.median, high: band.high, points: band.points, enough: band.enough } : undefined,
     bidRate,
-    targetBuyRate,
-    targetSellRate,
+    bidTotalCost: view?.totalCost,
+    targetBuyRate: input.load.targetBuyRate,
+    targetSellRate: input.load.targetSellRate,
     projectedMargin,
+    marginTarget: view?.marginTarget ?? undefined,
+    marginStatus: view?.marginStatus,
+    laneRateStatus: view?.laneRateStatus,
+    outsideBandPercent: view?.outsideBandPercent ?? undefined,
     rateVariancePercent,
     marginVariance,
-    pressureLevel: pressure,
-    evidence: [
-      ...evidence,
-      totalCost !== undefined ? `Bid total cost with accessorials: ${totalCost}` : "Bid total cost unavailable",
-      customerCharges > 0 ? `Customer recoverable charges: ${customerCharges}` : "No customer recoverable charges configured",
-    ],
+    pressureLevel,
+    evidence,
+    signals,
+    governanceSignal: signals.find((signal) => signal.severity === pressureLevel),
   };
 
-  analysis.governanceSignal = buildLaneSignal({
-    load: input.load,
-    bid: input.bid,
-    lane: input.lane,
-    analysis,
-  });
-
   recordWorkflowEvent({
-    eventType: analysis.governanceSignal ? "GOVERNANCE_SIGNAL_CREATED" : "BID_REVIEWED",
+    eventType: "BID_REVIEWED",
     loadId: input.load.loadId,
     bidId: input.bid?.bidId,
     carrierId: input.bid?.carrierId,
     summary: `Market rate analysis completed with ${analysis.pressureLevel} pressure.`,
     evidence,
-    governanceSignal: analysis.governanceSignal,
   });
 
   return analysis;

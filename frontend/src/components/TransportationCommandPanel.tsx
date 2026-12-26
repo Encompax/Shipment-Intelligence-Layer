@@ -208,9 +208,38 @@ type MarketAnalysis = {
   marketMedianRate?: number;
   bidRate?: number;
   projectedMargin?: number;
+  marginTarget?: number;
+  marginStatus?: "UNKNOWN" | "NO_TARGET" | "ON_TARGET" | "BELOW_TARGET" | "WELL_BELOW_TARGET" | "NO_MARGIN";
+  marketBand?: { low: number | null; high: number | null; points: number; enough: boolean };
+  laneRateStatus?: string;
+  outsideBandPercent?: number;
   rateVariancePercent?: number;
   marginVariance?: number;
   evidence: string[];
+};
+
+const MARGIN_STATUS_TEXT: Record<string, string> = {
+  NO_TARGET: "no target set",
+  ON_TARGET: "on target",
+  BELOW_TARGET: "below target",
+  WELL_BELOW_TARGET: "under half the target",
+  NO_MARGIN: "no margin",
+};
+
+// "Margin unknown" when the load has no sell rate, rather than a blank.
+const marginText = (analysis: MarketAnalysis | null) => {
+  if (!analysis?.marginStatus) return `Margin ${money(analysis?.projectedMargin)}`;
+  if (analysis.marginStatus === "UNKNOWN") return "Margin unknown (no sell rate)";
+  return `Margin ${money(analysis.projectedMargin)}, ${MARGIN_STATUS_TEXT[analysis.marginStatus] ?? analysis.marginStatus}`;
+};
+
+const bandText = (analysis: MarketAnalysis | null) => {
+  const band = analysis?.marketBand;
+  if (!band) return null;
+  if (!band.enough || band.low === null || band.high === null) return `Market band: not enough recent rates (${band.points})`;
+  const outside = analysis?.outsideBandPercent;
+  const where = analysis?.laneRateStatus === "ABOVE_BAND" ? `${outside}% above` : analysis?.laneRateStatus === "BELOW_BAND" ? `${outside}% below` : "within";
+  return `Band ${money(band.low)}–${money(band.high)}, bid ${where}`;
 };
 
 type DispatchReadiness = {
@@ -2166,8 +2195,9 @@ const TransportationCommandPanel: React.FC = () => {
                   <div className="ops-metrics">
                     <span>Median {money(marketAnalysis?.marketMedianRate)}</span>
                     <span>Bid {money(marketAnalysis?.bidRate)}</span>
-                    <span>Margin {money(marketAnalysis?.projectedMargin)}</span>
+                    <span>{marginText(marketAnalysis)}</span>
                     <span>Variance {marketAnalysis?.rateVariancePercent ?? "--"}%</span>
+                    {bandText(marketAnalysis) && <span>{bandText(marketAnalysis)}</span>}
                   </div>
                 </div>
 
