@@ -1729,12 +1729,28 @@ export async function listSilGovernanceSignalEnvelopes(filters?: { workspaceId?:
     .filter((record) => matchesWorkspace(record.signal, filters?.workspaceId));
 }
 
-export async function updateSilGovernanceSignalStatus(signalId: string, status: string) {
+export async function updateSilGovernanceSignalStatus(signalId: string, status: string, workspaceId?: string) {
   await seedSilPersistence();
-  const record = await prisma.silGovernanceSignalRecord.update({
-    where: { signalId },
-    data: { status },
-  });
+  // The local database is per container: a Cloud Run restart or a second
+  // instance doesn't have the proposal. Firestore does, so fall back to it
+  // rather than failing after the change was applied.
+  const local = await prisma.silGovernanceSignalRecord.findUnique({ where: { signalId } });
+  const durable = local ? null : (await listFirestoreSilGovernanceSignalEnvelopes({ workspaceId }))?.find((item) => item.signalId === signalId);
+  if (!local && !durable) throw new Error(`SIL_AGENT_PROPOSAL_NOT_FOUND: ${signalId}`);
+  const record = local
+    ? await prisma.silGovernanceSignalRecord.update({ where: { signalId }, data: { status } })
+    : await prisma.silGovernanceSignalRecord.upsert({
+      where: { signalId },
+      update: { status },
+      create: {
+        signalId,
+        signalType: durable!.signal.signalType,
+        severity: durable!.signal.severity,
+        sourceModule: durable!.signal.sourceModule,
+        status,
+        data: json(durable!.signal),
+      },
+    });
 
   const envelope = {
     signalId: record.signalId,

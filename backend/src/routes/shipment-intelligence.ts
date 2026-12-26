@@ -528,7 +528,8 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
       );
       await updateSilGovernanceSignalStatus(
         persisted.signalId,
-        bridge.sent ? "SENT_TO_ENCOMPAX" : "ENCOMPAX_SEND_FAILED"
+        bridge.sent ? "SENT_TO_ENCOMPAX" : "ENCOMPAX_SEND_FAILED",
+        requestWorkspaceId(req)
       );
       res.status(bridge.sent ? 202 : 502).json({ ...proposal, signalId: persisted.signalId, bridge });
     } catch (error) {
@@ -594,6 +595,10 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
         const report = await reportFailure(`SIL refused the transition${refusal ? `: ${refusal}` : ""}`);
         return res.status(409).json({ ...result, executionReport: report });
       }
+      // Claim the proposal before changing anything, so a retry can't apply it
+      // twice even if the report to Encompax doesn't get through (it can be
+      // resent). If the claim can't be saved, nothing has changed yet.
+      await updateSilGovernanceSignalStatus(signalId, LOCAL_EXECUTED_REPORT_PENDING, workspaceId);
       try {
         await updateSilLoadStatus(load.loadId, result.nextState, load.workspaceId);
         await persistSilWorkflowEvent({
@@ -603,20 +608,19 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
           evidence: [...result.event.evidence, `Encompax approval: ${signalId}`],
         });
       } catch (error) {
+        // Give the claim back so the approval can be retried.
+        await updateSilGovernanceSignalStatus(signalId, localEnvelope.status, workspaceId).catch(() => undefined);
         const report = await reportFailure(`SIL could not save the change: ${error instanceof Error ? error.message.slice(0, 200) : "unknown error"}`);
         return res.status(502).json({ error: "GOVERNED_EXECUTION_FAILED", executionReport: report });
       }
 
-      // Mark it used locally first, so a retry can't apply it twice even if the
-      // report to Encompax doesn't get through; that report is resent below.
-      await updateSilGovernanceSignalStatus(signalId, LOCAL_EXECUTED_REPORT_PENDING);
       const report = await reportEncompaxExecution(
         eventId,
         buildExecutionReport({ workspaceId: String(workspaceId || "default"), signalId, loadId: load.loadId, nextState, outcome: "EXECUTED" }),
         authorizationHeader,
       );
       const confirmed = reportAccepted(report.responseStatus, report.error);
-      if (confirmed) await updateSilGovernanceSignalStatus(signalId, LOCAL_EXECUTED);
+      if (confirmed) await updateSilGovernanceSignalStatus(signalId, LOCAL_EXECUTED, workspaceId);
       res.json({ ...result, governanceDecision: authorization, executionReport: { ...report, confirmed } });
     } catch (error) {
       res.status(502).json({ error: error instanceof Error ? error.message : "Governed execution failed" });
@@ -644,7 +648,7 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
         authorizationHeader,
       );
       const confirmed = reportAccepted(report.responseStatus, report.error);
-      if (confirmed) await updateSilGovernanceSignalStatus(signalId, LOCAL_EXECUTED);
+      if (confirmed) await updateSilGovernanceSignalStatus(signalId, LOCAL_EXECUTED, workspaceId);
       res.status(confirmed ? 200 : 502).json({ executionReport: { ...report, confirmed } });
     } catch (error) {
       res.status(502).json({ error: error instanceof Error ? error.message : "Execution report failed" });
@@ -1668,7 +1672,7 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
 
     const result = await sendSignalToEncompaxPlatformOverview(signalId, record.signal, req.headers.authorization ?? "");
     const status = result.sent ? "SENT_TO_ENCOMPAX" : "ENCOMPAX_SEND_FAILED";
-    const updated = await updateSilGovernanceSignalStatus(signalId, status);
+    const updated = await updateSilGovernanceSignalStatus(signalId, status, requestWorkspaceId(req));
 
     res.status(result.sent ? 200 : 502).json({
       success: result.sent,
@@ -1698,7 +1702,7 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
         req.headers.authorization ?? ""
       );
       const status = bridge.sent ? "SENT_TO_ENCOMPAX" : "ENCOMPAX_SEND_FAILED";
-      const updated = await updateSilGovernanceSignalStatus(record.signalId, status);
+      const updated = await updateSilGovernanceSignalStatus(record.signalId, status, requestWorkspaceId(req));
       results.push({ signalId: record.signalId, success: bridge.sent, updated, bridge });
     }
 
