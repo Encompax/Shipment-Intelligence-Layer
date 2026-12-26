@@ -67,6 +67,9 @@ export type AwardRecord = {
   laneId: string;
   externalPartnerId: string;
   awardType: AwardType;
+  // Routing guide rank from a TMS: 1 is the primary carrier, any other rank
+  // (often 999) a secondary carrier.
+  routingRank?: number;
   rate: number;
   currency: "USD";
   rateUnit: "PER_LOAD" | "PER_MILE" | "PER_PALLET" | "FLAT";
@@ -349,7 +352,15 @@ export function registerLaneRoutes(app: Express) {
     if (!auth) return;
     const laneId = cleanText(req.params.laneId, 180);
     const externalPartnerId = cleanText(req.body?.externalPartnerId, 180);
-    const awardType = cleanText(req.body?.awardType).toUpperCase() as AwardType;
+    const routingRank = optionalNumber(req.body?.routingRank);
+    if (routingRank !== undefined && (!Number.isInteger(routingRank) || routingRank < 1 || routingRank > 9999)) {
+      return res.status(400).json({ error: "Routing rank must be a whole number from 1 to 9999." });
+    }
+    const rankType: AwardType | undefined = routingRank === undefined ? undefined : routingRank === 1 ? "PRIMARY" : "BACKUP";
+    const awardType = (cleanText(req.body?.awardType).toUpperCase() || rankType || "") as AwardType;
+    if (rankType && awardType !== rankType) {
+      return res.status(400).json({ error: "Routing rank 1 is the primary award; any other rank is a backup award." });
+    }
     const rateUnit = cleanText(req.body?.rateUnit).toUpperCase() as AwardRecord["rateUnit"];
     const rate = Number(req.body?.rate);
     const capacity = optionalNumber(req.body?.capacity);
@@ -372,7 +383,7 @@ export function registerLaneRoutes(app: Express) {
 
     const now = new Date().toISOString();
     const award: AwardRecord = {
-      awardId: randomUUID(), workspaceId: auth.orgScope, laneId, externalPartnerId, awardType, rate,
+      awardId: randomUUID(), workspaceId: auth.orgScope, laneId, externalPartnerId, awardType, routingRank, rate,
       currency: "USD", rateUnit, capacity,
       effectiveFrom, effectiveTo: effectiveTo || undefined,
       notes: cleanText(req.body?.notes, 500) || undefined,

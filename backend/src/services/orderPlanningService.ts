@@ -39,6 +39,7 @@ export type PlanningCarrier = {
 export type PlanningAward = {
   awardId: string;
   awardType: string;
+  routingRank?: number;
   rate: number;
   currency: string;
   rateUnit: string;
@@ -272,7 +273,7 @@ export function scoreOrderLane(input: {
     .map((award) => {
       const partner = input.partners.find((candidate) => partnerId(candidate) === award.externalPartnerId);
       return {
-        awardId: award.awardId, awardType: award.awardType, rate: award.rate, currency: award.currency, rateUnit: award.rateUnit,
+        awardId: award.awardId, awardType: award.awardType, routingRank: award.routingRank, rate: award.rate, currency: award.currency, rateUnit: award.rateUnit,
         effectiveFrom: award.effectiveFrom, effectiveTo: award.effectiveTo,
         carrier: { externalPartnerId: award.externalPartnerId, name: clean(partner?.name || partner?.organizationName) || "Registered carrier", scac: clean(partner?.scac) || undefined },
       };

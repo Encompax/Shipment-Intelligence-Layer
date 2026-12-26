@@ -137,8 +137,13 @@ export function checkBidAward(bid: SilBid, siblings: SilBid[]) {
 async function updateBidRecord(
   bidId: string,
   workspaceId: string | undefined,
-  update: (bid: SilBid) => SilBid
+  change: (bid: SilBid) => SilBid
 ): Promise<{ before: SilBid; after: SilBid } | null> {
+  // Record when a bid is awarded, so a carrier slow to accept can be noticed.
+  const update = (bid: SilBid): SilBid => {
+    const next = change(bid);
+    return next.status === "AWARDED" && bid.status !== "AWARDED" ? { ...next, awardedAt: new Date().toISOString() } : next;
+  };
   if (isFirestorePrimaryEnabled()) {
     const scope = durableScope(workspaceId);
     return runDurableTransaction(scope, async (tx) => {
@@ -1782,6 +1787,12 @@ export async function updateSilGovernanceSignalStatus(signalId: string, status: 
   await mirrorSilGovernanceSignalToFirestore(envelope);
   await upsertFirestoreSilGovernanceSignal(envelope);
   return envelope;
+}
+
+// The id a signal is stored under: one per organization, type, load (or
+// shipment) and carrier, so re-checking a condition updates the same signal.
+export function governanceSignalId(signal: SilGovernanceSignalDraft) {
+  return signalId(withWorkspace(signal));
 }
 
 export async function persistSilGovernanceSignal(signal: SilGovernanceSignalDraft, status = "DRAFT") {
