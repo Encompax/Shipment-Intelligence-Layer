@@ -1,7 +1,7 @@
 # SIL Operational Signals
 
-Rule-based signals for tender response delay, appointment breach risk and load at
-risk, plus tender performance. The rules are pure functions in
+Rule-based signals for tender response delay, appointment breach risk, load at
+risk, lane rate exception and broker margin risk, plus tender performance. The rules are pure functions in
 `backend/src/services/shipmentIntelligence/signalRules.ts`, with every threshold in
 `SIGNAL_RULES`. Signals are advisory: they never change a load, tender, bid or
 shipment, and sending one to Encompax stays a person's action.
@@ -90,6 +90,53 @@ an appointment falls outside the window, one of them is wrong, so both signals
 report it: the appointment signal (`appointment_and_load_window_disagree`, with
 `related_signal` naming the load signal) and the load signal (reason
 `APPOINTMENT_WINDOW_MISMATCH`). Correcting either record clears both.
+
+## Lane Rate Exception
+
+`LANE_RATE_EXCEPTION`, rule tag `lane-rate-band`, one per bid still in play
+(received, shortlisted or awarded) on an open load. It compares the bid's total
+cost with the lane's market band.
+
+- The load's lane is the lane with the same origin and destination state, mode
+  and equipment.
+- The band comes from that lane's market rates observed in the last 30 days: the
+  middle of their lows, medians and highs (a rate with no low or high uses its
+  median). Fewer than 3 such rates is not enough, and no signal is raised.
+- The bid's total cost is its rate plus fuel, accessorials, lumper and detention.
+  An accepted counteroffer replaces the bid's rate.
+- Outside the band by less than 8% is MEDIUM, 8% or more HIGH, 18% or more
+  CRITICAL. Both directions count: a buy far over the market costs margin, and
+  one far under it is more likely to fall off.
+
+## Broker Margin Risk
+
+`BROKER_MARGIN_RISK`, rule tag `broker-margin`, for the same bids. Projected
+margin is the load's sell rate plus the customer's recoverable charges (fuel,
+accessorials, lumper) minus the bid's total cost.
+
+| Projected margin | Severity |
+| --- | --- |
+| Zero or less | CRITICAL |
+| Under half the load's margin target | HIGH |
+| Under the target | MEDIUM |
+| At or over the target, or no target set and above zero | no signal |
+
+A load with no sell rate raises no margin signal; the market rate check shows
+"Margin unknown" for its bids.
+
+Both rules run on the next read after a bid is created or its commercials,
+counteroffer or status change, like every rule. A rejected, withdrawn or expired
+bid stops counting, so its signals resolve. `GET /market-rates/analyze` uses the
+same rules, so its pressure, band and margin status match the signal list; it
+doesn't save signals itself.
+
+Before these rules, the bid review and the market rate check raised these two
+types per bid with their own thresholds. The bid review now routes a margin or
+rate concern as a bid review (`LOAD_BOARD_BID_OPPORTUNITY`), and evaluation
+resolves the older per-bid signals of these types (tagged `matching-engine` or
+`market-rate`) whenever the rule doesn't raise the same one. The overview's
+lane planning signal, which shares the `LANE_RATE_EXCEPTION` type, is not
+affected.
 
 ## Calendar Feed
 

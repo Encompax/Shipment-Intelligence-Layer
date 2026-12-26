@@ -505,14 +505,24 @@ export type SilMarketRateAnalysis = {
   loadId?: string;
   bidId?: string;
   marketMedianRate?: number;
+  marketBand?: { low: number | null; median: number | null; high: number | null; points: number; enough: boolean };
   bidRate?: number;
+  bidTotalCost?: number;
   targetBuyRate?: number;
   targetSellRate?: number;
   projectedMargin?: number;
+  marginTarget?: number;
+  // UNKNOWN when the load has no sell rate.
+  marginStatus?: "UNKNOWN" | "NO_TARGET" | "ON_TARGET" | "BELOW_TARGET" | "WELL_BELOW_TARGET" | "NO_MARGIN";
+  laneRateStatus?: "NOT_ENOUGH_MARKET_DATA" | "NO_LANE" | "WITHIN_BAND" | "ABOVE_BAND" | "BELOW_BAND";
+  outsideBandPercent?: number;
   rateVariancePercent?: number;
   marginVariance?: number;
   pressureLevel: SilSeverity;
   evidence: string[];
+  // The lane rate and margin signals the rules raise for this bid. Evaluation
+  // saves them; the check only shows them.
+  signals?: SilGovernanceSignalDraft[];
   governanceSignal?: SilGovernanceSignalDraft;
 };
 

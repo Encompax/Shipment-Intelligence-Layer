@@ -19,6 +19,7 @@ import {
   requestTrackingUpdate,
 } from "../services/shipmentIntelligence/carrierProviderAdapter";
 import { analyzeMarketRate } from "../services/shipmentIntelligence/marketRateService";
+import { laneForLoad } from "../services/shipmentIntelligence/signalRules";
 import {
   buildSilOperationsOverview,
   SilOperationArea,
@@ -1700,25 +1701,27 @@ export function registerShipmentIntelligenceRoutes(app: Express) {
 
   router.get("/market-rates/analyze", async (req: Request, res: Response) => {
     const workspaceId = requestWorkspaceId(req);
-    const [loads, bids, lanes, marketRates] = await Promise.all([
+    const [loads, bids, lanes, marketRates, carriers] = await Promise.all([
       listSilLoads({ workspaceId }),
       listSilBids({ workspaceId }),
       listSilLanes({ workspaceId }),
       listSilMarketRates({ workspaceId }),
+      listSilCarriers({ workspaceId }),
     ]);
     const load = loads.find((item) => item.loadId === req.query.loadId);
     if (!load) return res.status(404).json({ error: "Valid loadId query parameter is required" });
 
-    const bid = req.query.bidId ? bids.find((item) => item.bidId === req.query.bidId) : undefined;
-    const lane = lanes.find(
-      (item) =>
-        item.originRegion === load.origin.state &&
-        item.destinationRegion === load.destination.state &&
-        item.mode === load.mode &&
-        item.equipmentType === load.equipmentType
-    );
-    const analysis = analyzeMarketRate({ load, bid, lane, observations: marketRates });
-    if (analysis.governanceSignal) await persistSilGovernanceSignal(analysis.governanceSignal);
+    const bid = req.query.bidId ? bids.find((item) => item.bidId === req.query.bidId && item.loadId === load.loadId) : undefined;
+    const lane = laneForLoad(load, lanes);
+    // The lane rate and margin signals are saved by signal evaluation, which
+    // runs after any bid change; this check only shows them.
+    const analysis = analyzeMarketRate({
+      load,
+      bid,
+      lane,
+      observations: marketRates,
+      carrierNames: Object.fromEntries(carriers.map((carrier) => [carrier.carrierId, carrier.carrierName])),
+    });
 
     res.json({ analysis });
   });

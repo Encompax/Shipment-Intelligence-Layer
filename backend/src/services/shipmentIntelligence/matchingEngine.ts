@@ -351,9 +351,9 @@ export function buildGovernanceSignalFromMatch(context: MatchContext, score: Sil
     signalType:
       score.riskFlags?.some((flag) => flag.includes("credit") || flag.includes("safety") || flag.includes("blocked"))
         ? "CARRIER_CREDIT_RISK"
-        : score.riskFlags?.some((flag) => flag.includes("margin") || flag.includes("rate"))
-          ? "BROKER_MARGIN_RISK"
-          : "LOAD_BOARD_BID_OPPORTUNITY",
+        // Margin and lane rate have their own rules (signalRules.ts); a bid that
+        // needs review for them is routed as a bid review here.
+        : "LOAD_BOARD_BID_OPPORTUNITY",
     sourceModule: "SHIPMENT_INTELLIGENCE_LAYER",
     severity,
     confidenceScore: round(Math.max(0.55, Math.min(0.95, score.score / 100))),

@@ -1,6 +1,6 @@
-// Operational signal rules: tender response delay, appointment breach risk and
-// load at risk, plus tender performance (primary carrier acceptance and spot
-// quote response). Pure functions of the records and the current time, so every
+// Operational signal rules: tender response delay, appointment breach risk,
+// load at risk, lane rate exception and broker margin risk, plus tender
+// performance (primary carrier acceptance and spot quote response). Pure functions of the records and the current time, so every
 // rule can be tested on a fixed clock. Signals are advisory: nothing here changes
 // a load, tender, bid or shipment.
 import type { PlannedLoadRecord } from "../orderPlanningDecisionService";
@@ -8,8 +8,10 @@ import type { TenderIssuanceRecord, TenderQueueState, TenderResponseRecord } fro
 import type {
   SilBid,
   SilGovernanceSignalDraft,
+  SilLaneProfile,
   SilLoad,
   SilLoadPosting,
+  SilMarketRateObservation,
   SilSeverity,
   SilShipment,
   SilStop,
@@ -36,9 +38,21 @@ export const SIGNAL_RULES = {
   // Routing guide rank of the primary carrier. Any other rank (TMS exports often
   // use 999) is a secondary carrier.
   primaryRoutingRank: 1,
+  // Lane rate exception: a bid's total cost outside the lane's market band.
+  // The band needs enough recent market rates to be worth comparing against.
+  marketWindowDays: 30,
+  marketMinPoints: 3,
+  laneRateHighPercent: 8,
+  laneRateCriticalPercent: 18,
 } as const;
 
-export const RULE_SIGNAL_TYPES = ["TENDER_RESPONSE_DELAY", "APPOINTMENT_BREACH_RISK", "LOAD_AT_RISK"] as const;
+export const RULE_SIGNAL_TYPES = [
+  "TENDER_RESPONSE_DELAY",
+  "APPOINTMENT_BREACH_RISK",
+  "LOAD_AT_RISK",
+  "LANE_RATE_EXCEPTION",
+  "BROKER_MARGIN_RISK",
+] as const;
 export const RULE_TAG = "sil-rule";
 
 export type TenderQueueEntry = {
@@ -57,6 +71,8 @@ export type SignalRuleInput = {
   shipments: SilShipment[];
   tenderQueue: TenderQueueEntry[];
   carrierNames?: Record<string, string>;
+  lanes?: SilLaneProfile[];
+  marketRates?: SilMarketRateObservation[];
 };
 
 const HOUR = 3_600_000;
@@ -694,10 +710,190 @@ function loadSignals(
   return signals;
 }
 
+// ---------------------------------------------------------------------------
+// Commercial signals: lane rate exception and broker margin risk, one of each at
+// most per bid still in play (received, shortlisted or awarded) on an open load.
+
+const BID_IN_PLAY: SilBid["status"][] = ["RECEIVED", "SHORTLISTED", "AWARDED"];
+const round2 = (value: number) => Math.round(value * 100) / 100;
+const num = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const middleValue = (values: number[]) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+};
+const usd = (value: number) => `${value < 0 ? "-" : ""}$${Math.abs(value).toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+
+export function laneForLoad(load: SilLoad, lanes: SilLaneProfile[] = []) {
+  return lanes.find((lane) =>
+    lane.originRegion === load.origin?.state &&
+    lane.destinationRegion === load.destination?.state &&
+    lane.mode === load.mode &&
+    lane.equipmentType === load.equipmentType);
+}
+
+// What the carrier costs: an accepted counteroffer replaces the bid's linehaul.
+export function bidTotalCost(bid: SilBid) {
+  const extras = (bid.fuelSurcharge ?? 0) + (bid.accessorialTotal ?? 0) + (bid.lumperFee ?? 0) + (bid.detentionEstimate ?? 0);
+  if (bid.counterOfferStatus === "ACCEPTED" && num(bid.counterOfferRate)) return round2(bid.counterOfferRate + extras);
+  return round2(num(bid.totalCost) ? bid.totalCost : bid.bidRate + extras);
+}
+
+export type MarketBand = {
+  laneId: string;
+  points: number;
+  enough: boolean;
+  low: number | null;
+  median: number | null;
+  high: number | null;
+};
+
+// The lane's market band from rates observed in the last marketWindowDays: the
+// middle of the observed lows, medians and highs. Fewer than marketMinPoints
+// rates is not enough to call a bid an exception.
+export function laneMarketBand(laneId: string, observations: SilMarketRateObservation[] = [], now: Date): MarketBand {
+  const since = now.getTime() - SIGNAL_RULES.marketWindowDays * 24 * HOUR;
+  const points = observations.filter((item) => {
+    const at = time(item.observedAt);
+    return item.laneId === laneId && at !== null && at >= since && at <= now.getTime() && num(item.medianRate) && item.medianRate > 0;
+  });
+  if (points.length < SIGNAL_RULES.marketMinPoints) return { laneId, points: points.length, enough: false, low: null, median: null, high: null };
+  const mid = middleValue(points.map((item) => item.medianRate as number));
+  const low = middleValue(points.map((item) => (num(item.lowRate) && item.lowRate > 0 ? item.lowRate : (item.medianRate as number))));
+  const high = middleValue(points.map((item) => (num(item.highRate) && item.highRate > 0 ? item.highRate : (item.medianRate as number))));
+  return { laneId, points: points.length, enough: true, low: round2(Math.min(low, mid)), median: round2(mid), high: round2(Math.max(high, mid)) };
+}
+
+export type MarginStatus = "UNKNOWN" | "NO_TARGET" | "ON_TARGET" | "BELOW_TARGET" | "WELL_BELOW_TARGET" | "NO_MARGIN";
+export type LaneRateStatus = "NOT_ENOUGH_MARKET_DATA" | "NO_LANE" | "WITHIN_BAND" | "ABOVE_BAND" | "BELOW_BAND";
+
+export function bidCommercials(load: SilLoad, bid: SilBid, band: MarketBand | null) {
+  const totalCost = bidTotalCost(bid);
+  const customerCharges = (load.fuelSurcharge ?? 0) + (load.accessorialEstimate ?? 0) + (load.lumperEstimate ?? 0);
+  const sellTotal = num(load.targetSellRate) ? round2(load.targetSellRate + customerCharges) : null;
+  const projectedMargin = sellTotal === null ? null : round2(sellTotal - totalCost);
+  const marginTarget = num(load.marginTarget) && load.marginTarget > 0 ? load.marginTarget : null;
+
+  let marginStatus: MarginStatus = "UNKNOWN";
+  let marginSeverity: SilSeverity | null = null;
+  if (projectedMargin !== null) {
+    if (projectedMargin <= 0) [marginStatus, marginSeverity] = ["NO_MARGIN", "CRITICAL"];
+    else if (marginTarget === null) marginStatus = "NO_TARGET";
+    else if (projectedMargin < marginTarget / 2) [marginStatus, marginSeverity] = ["WELL_BELOW_TARGET", "HIGH"];
+    else if (projectedMargin < marginTarget) [marginStatus, marginSeverity] = ["BELOW_TARGET", "MEDIUM"];
+    else marginStatus = "ON_TARGET";
+  }
+
+  let laneRateStatus: LaneRateStatus = band ? "NOT_ENOUGH_MARKET_DATA" : "NO_LANE";
+  let outsideBandPercent: number | null = null;
+  let laneRateSeverity: SilSeverity | null = null;
+  if (band?.enough && band.low !== null && band.high !== null) {
+    if (totalCost > band.high) [laneRateStatus, outsideBandPercent] = ["ABOVE_BAND", round1(((totalCost - band.high) / band.high) * 100)];
+    else if (totalCost < band.low) [laneRateStatus, outsideBandPercent] = ["BELOW_BAND", round1(((band.low - totalCost) / band.low) * 100)];
+    else laneRateStatus = "WITHIN_BAND";
+    if (outsideBandPercent !== null) {
+      laneRateSeverity = outsideBandPercent >= SIGNAL_RULES.laneRateCriticalPercent ? "CRITICAL"
+        : outsideBandPercent >= SIGNAL_RULES.laneRateHighPercent ? "HIGH" : "MEDIUM";
+    }
+  }
+  return { totalCost, customerCharges, sellTotal, projectedMargin, marginTarget, marginStatus, marginSeverity, laneRateStatus, outsideBandPercent, laneRateSeverity };
+}
+
+export type BidCommercials = ReturnType<typeof bidCommercials>;
+
+export function commercialSignalsForBid(
+  input: Pick<SignalRuleInput, "workspaceId" | "carrierNames">,
+  load: SilLoad,
+  bid: SilBid,
+  lane: SilLaneProfile | undefined,
+  band: MarketBand | null,
+  view: BidCommercials = bidCommercials(load, bid, band),
+) {
+  const signals: SilGovernanceSignalDraft[] = [];
+  const carrier = input.carrierNames?.[bid.carrierId] || bid.carrierId;
+  const entities = { loads: [load.loadId], carriers: [bid.carrierId], customers: [load.customerId], lanes: lane ? [lane.laneId] : [] };
+  const bidMetrics = { bid_id: bid.bidId, bid_status: bid.status, bid_total_cost: view.totalCost };
+
+  if (view.laneRateSeverity && band && view.outsideBandPercent !== null) {
+    const above = view.laneRateStatus === "ABOVE_BAND";
+    signals.push(draft({
+      workspaceId: input.workspaceId,
+      signalType: "LANE_RATE_EXCEPTION",
+      rule: "lane-rate-band",
+      severity: view.laneRateSeverity,
+      description: `${carrier}'s bid of ${usd(view.totalCost)} on load ${load.loadId} is ${view.outsideBandPercent}% ${above ? "above" : "below"} the lane's market band (${usd(band.low!)}–${usd(band.high!)}, ${plural(band.points, "rate")} in the last ${SIGNAL_RULES.marketWindowDays} days).`,
+      domains: ["TRANSPORTATION", "FREIGHT_BROKERAGE", "FINANCE"],
+      entities,
+      metrics: {
+        ...bidMetrics,
+        market_band_low: band.low,
+        market_band_median: band.median,
+        market_band_high: band.high,
+        market_points: band.points,
+        outside_band_percent: view.outsideBandPercent,
+        direction: above ? "ABOVE" : "BELOW",
+      },
+      action: {
+        type: "REVIEW_BUY_RATE",
+        description: above
+          ? "Negotiate the rate or check the bid's charges before awarding: recent market rates on this lane are lower."
+          : "Check the carrier can cover the load at this rate before awarding: buys well under market fall off more often.",
+      },
+      ref: `sil:bid:${bid.bidId}`,
+    }));
+  }
+
+  if (view.marginSeverity && view.projectedMargin !== null && view.sellTotal !== null) {
+    signals.push(draft({
+      workspaceId: input.workspaceId,
+      signalType: "BROKER_MARGIN_RISK",
+      rule: "broker-margin",
+      severity: view.marginSeverity,
+      description: view.marginStatus === "NO_MARGIN"
+        ? `Projected margin on load ${load.loadId} with ${carrier} is ${usd(view.projectedMargin)}: the carrier's cost of ${usd(view.totalCost)} is ${view.projectedMargin === 0 ? "the same as" : "more than"} the sell rate of ${usd(view.sellTotal)}.`
+        : `Projected margin on load ${load.loadId} with ${carrier} is ${usd(view.projectedMargin)}, ${view.marginStatus === "WELL_BELOW_TARGET" ? "under half" : "below"} the ${usd(view.marginTarget!)} target.`,
+      domains: ["FREIGHT_BROKERAGE", "FINANCE"],
+      entities,
+      metrics: {
+        ...bidMetrics,
+        sell_total: view.sellTotal,
+        projected_margin: view.projectedMargin,
+        margin_target: view.marginTarget,
+        margin_status: view.marginStatus,
+      },
+      action: {
+        type: "REVIEW_MARGIN",
+        description: "Before awarding, renegotiate the buy, review the sell rate or accessorials with the customer, or accept the lower margin.",
+      },
+      ref: `sil:bid:${bid.bidId}`,
+    }));
+  }
+  return signals;
+}
+
+function commercialSignals(input: SignalRuleInput) {
+  const signals: SilGovernanceSignalDraft[] = [];
+  const bands = new Map<string, MarketBand>();
+  for (const bid of input.bids) {
+    if (!BID_IN_PLAY.includes(bid.status)) continue;
+    const load = input.loads.find((item) => item.loadId === bid.loadId);
+    if (!load || CLOSED_LOAD.includes(load.status)) continue;
+    const lane = laneForLoad(load, input.lanes);
+    let band: MarketBand | null = null;
+    if (lane) {
+      band = bands.get(lane.laneId) ?? laneMarketBand(lane.laneId, input.marketRates, input.now);
+      bands.set(lane.laneId, band);
+    }
+    signals.push(...commercialSignalsForBid(input, load, bid, lane, band));
+  }
+  return signals;
+}
+
 export function evaluateSignalRules(input: SignalRuleInput) {
   const performance = tenderPerformance(input);
   const tender = tenderDelaySignals(input, performance);
   const appointments = appointmentSignals(input);
   const loads = loadSignals(input, tender, appointments);
-  return { signals: [...tender, ...appointments.map((item) => item.signal), ...loads], performance };
+  const commercial = commercialSignals(input);
+  return { signals: [...tender, ...appointments.map((item) => item.signal), ...loads, ...commercial], performance };
 }
