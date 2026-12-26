@@ -21,15 +21,19 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install backend dependencies
         working-directory: backend
         run: npm ci
 
-      - name: Build backend
+      - name: Generate database client
         working-directory: backend
-        run: npm run build
+        run: npx prisma generate
+
+      - name: Build and test backend
+        working-directory: backend
+        run: npm test
 
       - name: Install frontend dependencies
         working-directory: frontend
