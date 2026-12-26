@@ -1,12 +1,13 @@
 // Operational signal rules: tender response delay, appointment breach risk,
-// load at risk, lane rate exception and broker margin risk, plus tender
-// performance (primary carrier acceptance and spot quote response). Pure functions of the records and the current time, so every
+// load at risk, lane rate exception, broker margin risk and carrier falloff
+// risk, plus tender performance (primary carrier acceptance and spot quote response). Pure functions of the records and the current time, so every
 // rule can be tested on a fixed clock. Signals are advisory: nothing here changes
 // a load, tender, bid or shipment.
 import type { PlannedLoadRecord } from "../orderPlanningDecisionService";
 import type { TenderIssuanceRecord, TenderQueueState, TenderResponseRecord } from "../tenderQueueService";
 import type {
   SilBid,
+  SilCarrierProfile,
   SilGovernanceSignalDraft,
   SilLaneProfile,
   SilLoad,
@@ -44,6 +45,14 @@ export const SIGNAL_RULES = {
   marketMinPoints: 3,
   laneRateHighPercent: 8,
   laneRateCriticalPercent: 18,
+  // Carrier falloff: a carrier declining a load after it was awarded, or backing
+  // out after accepting. The rate needs enough awards in the window to mean
+  // anything; with fewer, the carrier profile's imported falloff rate is used.
+  falloffWindowDays: 90,
+  falloffMediumRate: 0.1,
+  falloffHighRate: 0.2,
+  falloffHighEvents: 2,
+  falloffMinAwards: 5,
 } as const;
 
 export const RULE_SIGNAL_TYPES = [
@@ -52,6 +61,7 @@ export const RULE_SIGNAL_TYPES = [
   "LOAD_AT_RISK",
   "LANE_RATE_EXCEPTION",
   "BROKER_MARGIN_RISK",
+  "CARRIER_FALLOFF_RISK",
 ] as const;
 export const RULE_TAG = "sil-rule";
 
@@ -73,6 +83,7 @@ export type SignalRuleInput = {
   carrierNames?: Record<string, string>;
   lanes?: SilLaneProfile[];
   marketRates?: SilMarketRateObservation[];
+  carriers?: Pick<SilCarrierProfile, "carrierId" | "carrierName" | "falloffRate">[];
 };
 
 const HOUR = 3_600_000;
@@ -659,7 +670,10 @@ function loadSignals(
     if (CLOSED_LOAD.includes(load.status)) continue;
     if (input.shipments.some((item) => item.loadId === load.loadId && item.state === "DELIVERED")) continue;
     const reasons: LoadReason[] = [];
-    const covered = COVERED_LOAD.includes(load.status) || input.bids.some((bid) => bid.loadId === load.loadId && bid.status === "AWARDED");
+    // A load stays "carrier selected" after the awarded carrier declines, so a
+    // falloff with no carrier awarded since means it isn't covered.
+    const fell = openFalloffOn(input, load.loadId);
+    const covered = !fell && (COVERED_LOAD.includes(load.status) || input.bids.some((bid) => bid.loadId === load.loadId && bid.status === "AWARDED"));
     const hoursToPickup = hoursUntil(input.now, load.pickupWindowStart);
     const pressure = covered ? null : pickupPressure(hoursToPickup);
     if (pressure) {
@@ -669,6 +683,14 @@ function loadSignals(
         text: hoursToPickup !== null && hoursToPickup < 0
           ? "the pickup window has opened and no carrier is awarded."
           : `no carrier is awarded and pickup opens in ${round1(hoursToPickup ?? 0)} h.`,
+      });
+    }
+    if (fell) {
+      const who = input.carrierNames?.[fell.carrierId] || fell.carrierId;
+      reasons.push({
+        code: "CARRIER_FELL_OFF",
+        severity: maxSeverity("HIGH", pressure),
+        text: fell.kind === "BACKED_OUT" ? `${who} backed out after accepting and it hasn't been re-covered.` : `${who} declined it after the award and it hasn't been re-covered.`,
       });
     }
     const deliveryEnd = time(load.deliveryWindowEnd);
@@ -889,11 +911,134 @@ function commercialSignals(input: SignalRuleInput) {
   return signals;
 }
 
+// ---------------------------------------------------------------------------
+// Carrier falloff risk: one signal per carrier, from what it did after being
+// awarded load-board loads, its imported falloff rate, and (when it is also a
+// primary routing-guide carrier under the same ID) its primary acceptance.
+
+export type FalloffEvent = { carrierId: string; bidId: string; loadId: string; kind: "DECLINED_AFTER_AWARD" | "BACKED_OUT"; at: number };
+
+// A decline recorded after the award: before any acceptance it's a decline
+// after award, after one it's a backout.
+export function postAwardFalloff(bid: SilBid): FalloffEvent | null {
+  const awardedAt = time(bid.awardedAt);
+  if (awardedAt === null) return null;
+  const responses = (bid.tenderResponses ?? [])
+    .map((response) => ({ response, at: time(response.respondedAt) }))
+    .filter((item): item is { response: NonNullable<SilBid["tenderResponses"]>[number]; at: number } => item.at !== null && item.at >= awardedAt)
+    .sort((a, b) => a.at - b.at);
+  let accepted = false;
+  for (const { response, at } of responses) {
+    if (ACCEPTANCES.has(response.responseType)) accepted = true;
+    else if (DECLINES.has(response.responseType)) {
+      return { carrierId: bid.carrierId, bidId: bid.bidId, loadId: bid.loadId, kind: accepted ? "BACKED_OUT" : "DECLINED_AFTER_AWARD", at };
+    }
+  }
+  return null;
+}
+
+// The latest falloff on a load that is still open and has no carrier awarded since.
+function openFalloffOn(input: SignalRuleInput, loadId: string) {
+  const load = input.loads.find((item) => item.loadId === loadId);
+  if (!load || CLOSED_LOAD.includes(load.status)) return null;
+  if (input.bids.some((bid) => bid.loadId === loadId && bid.status === "AWARDED")) return null;
+  return input.bids
+    .filter((bid) => bid.loadId === loadId)
+    .map(postAwardFalloff)
+    .filter((event): event is FalloffEvent => Boolean(event))
+    .sort((a, b) => b.at - a.at)[0] ?? null;
+}
+
+// Imported rates are usually a fraction (0.12); a whole number is a percent.
+const asFraction = (value: unknown) => (num(value) && value >= 0 ? (value > 1 ? value / 100 : value) : null);
+const pct = (value: number) => `${Math.round(value * 1000) / 10}%`;
+
+function carrierFalloffSignals(input: SignalRuleInput, performance: TenderPerformance) {
+  const signals: SilGovernanceSignalDraft[] = [];
+  const since = input.now.getTime() - SIGNAL_RULES.falloffWindowDays * 24 * HOUR;
+  const openLoad = (loadId: string) => {
+    const load = input.loads.find((item) => item.loadId === loadId);
+    return Boolean(load && !CLOSED_LOAD.includes(load.status));
+  };
+  const carrierIds = new Set<string>([...input.bids.map((bid) => bid.carrierId), ...(input.carriers ?? []).map((item) => item.carrierId)]);
+
+  for (const carrierId of carrierIds) {
+    const name = input.carrierNames?.[carrierId] || input.carriers?.find((item) => item.carrierId === carrierId)?.carrierName || carrierId;
+    const bids = input.bids.filter((bid) => bid.carrierId === carrierId);
+    const awards = bids.filter((bid) => (time(bid.awardedAt) ?? -1) >= since);
+    const events = awards.map(postAwardFalloff).filter((event): event is FalloffEvent => Boolean(event) && event!.at >= since);
+    const open = events.filter((event) => openFalloffOn(input, event.loadId)?.bidId === event.bidId);
+    const historyRate = awards.length >= SIGNAL_RULES.falloffMinAwards ? events.length / awards.length : null;
+    const profileRate = asFraction(input.carriers?.find((item) => item.carrierId === carrierId)?.falloffRate);
+    const falloffRate = historyRate ?? profileRate;
+    const primary = performance.routingGuide.primary.carriers.find((item) => item.carrierId === carrierId);
+    const primaryLow = primary && primary.acceptanceRate !== null && primary.accepted + primary.notAccepted >= SIGNAL_RULES.primaryAcceptanceMinTenders
+      && primary.acceptanceRate < SIGNAL_RULES.primaryAcceptanceThreshold;
+    // Only carriers that matter now: one with a bid in play or a load awarded,
+    // unless it has just left a load uncovered.
+    const exposure = bids.filter((bid) => BID_IN_PLAY.includes(bid.status) && openLoad(bid.loadId));
+
+    const reasons: LoadReason[] = [];
+    for (const event of open) {
+      reasons.push({
+        code: event.kind,
+        severity: "CRITICAL",
+        text: event.kind === "BACKED_OUT" ? `backed out of load ${event.loadId} after accepting it.` : `declined load ${event.loadId} after it was awarded.`,
+      });
+    }
+    if (events.length >= SIGNAL_RULES.falloffHighEvents) {
+      reasons.push({ code: "REPEATED_FALLOFF", severity: "HIGH", text: `fell off ${plural(events.length, "awarded load")} in the last ${SIGNAL_RULES.falloffWindowDays} days.` });
+    }
+    if (falloffRate !== null && falloffRate >= SIGNAL_RULES.falloffMediumRate) {
+      reasons.push({
+        code: "FALLOFF_RATE",
+        severity: falloffRate >= SIGNAL_RULES.falloffHighRate ? "HIGH" : "MEDIUM",
+        text: historyRate !== null
+          ? `falls off ${pct(falloffRate)} of awarded loads (${events.length} of ${awards.length}).`
+          : `has an imported falloff rate of ${pct(falloffRate)}.`,
+      });
+    }
+    if (primaryLow && primary) {
+      reasons.push({ code: "LOW_PRIMARY_ACCEPTANCE", severity: "MEDIUM", text: `accepts ${pct(primary.acceptanceRate!)} of its primary routing-guide tenders.` });
+    }
+    if (!reasons.length || (!open.length && !exposure.length)) continue;
+
+    const severity = maxSeverity(...reasons.map((item) => item.severity));
+    signals.push(draft({
+      workspaceId: input.workspaceId,
+      signalType: "CARRIER_FALLOFF_RISK",
+      rule: "carrier-falloff",
+      severity,
+      description: `${name} is a falloff risk: ${reasons.map((item) => item.text).join(" ")}`,
+      domains: ["TRANSPORTATION", "FREIGHT_BROKERAGE", "RISK"],
+      entities: { carriers: [carrierId] },
+      metrics: {
+        reasons: reasons.map((item) => item.code).join(","),
+        falloff_rate: falloffRate === null ? null : Math.round(falloffRate * 1000) / 1000,
+        falloff_rate_source: historyRate !== null ? "HISTORY" : profileRate !== null ? "PROFILE" : null,
+        awards_in_window: awards.length,
+        falloffs_in_window: events.length,
+        declined_after_award: events.filter((event) => event.kind === "DECLINED_AFTER_AWARD").length,
+        backed_out: events.filter((event) => event.kind === "BACKED_OUT").length,
+        open_falloff_loads: open.map((event) => event.loadId).join(",") || null,
+        loads_in_play: exposure.map((bid) => bid.loadId).filter((id, i, all) => all.indexOf(id) === i).join(",") || null,
+        primary_acceptance_rate: primary?.acceptanceRate ?? null,
+      },
+      action: open.length
+        ? { type: "RECOVER_FALLEN_OFF_LOAD", description: "Re-cover the load with another carrier now, and review this carrier before awarding it more loads." }
+        : { type: "REVIEW_CARRIER_RELIABILITY", description: "Before awarding, weigh this carrier's falloff record: prefer a carrier that holds its loads, or confirm capacity in writing." },
+      ref: `sil:carrier:${carrierId}`,
+    }));
+  }
+  return signals;
+}
+
 export function evaluateSignalRules(input: SignalRuleInput) {
   const performance = tenderPerformance(input);
   const tender = tenderDelaySignals(input, performance);
   const appointments = appointmentSignals(input);
   const loads = loadSignals(input, tender, appointments);
   const commercial = commercialSignals(input);
-  return { signals: [...tender, ...appointments.map((item) => item.signal), ...loads, ...commercial], performance };
+  const falloff = carrierFalloffSignals(input, performance);
+  return { signals: [...tender, ...appointments.map((item) => item.signal), ...loads, ...commercial, ...falloff], performance };
 }
